@@ -4,8 +4,44 @@
 
 **当前版本：v1.9.91** · CLIProxyAPI 号池同步 · 号池统计修正 · 无 SSO 续期失败硬删 · 历史压缩默认关（智商优先）
 
-[![GHCR](https://img.shields.io/badge/ghcr.io-hm2899%2Fgrokcli--2api-blue)](https://github.com/users/HM2899/packages/container/package/grokcli-2api)
-[![Release](https://img.shields.io/github/v/release/HM2899/grokcli-2api?display_name=tag)](https://github.com/HM2899/grokcli-2api/releases)
+## 优化分支说明
+
+仓库：[`TTW-F/grokcli-2api-sub2api`](https://github.com/TTW-F/grokcli-2api-sub2api)
+
+优化分支：`optimize/high-performance` · 上游基线：[`HM2899/grokcli-2api` v1.9.91](https://github.com/HM2899/grokcli-2api/tree/v1.9.91)
+
+[![Quality gate](https://github.com/TTW-F/grokcli-2api-sub2api/actions/workflows/quality.yml/badge.svg?branch=optimize/high-performance)](https://github.com/TTW-F/grokcli-2api-sub2api/actions/workflows/quality.yml)
+
+本分支在 v1.9.91 基础上优化高并发账号池、请求可靠性、注册恢复、可观测性和管理台体验。已完成的改动如下：
+
+| 优化方向 | 已实现行为 |
+|----------|------------|
+| 大账号池调度 | `O(n log k)` Top-K、Top-K 内加权无放回、全池/旋转窗口选择，避免固定头部账号垄断 |
+| 多 Worker 并发 | Redis Lua 原子占用/释放账号并发槽；故障链只预占首账号，真实切换时才占用后续账号 |
+| 动态质量评分 | 综合 inflight、持久健康度、错误率 EWMA、TTFT EWMA、使用量和最近使用时间 |
+| 会话粘性逃逸 | 粘性账号并发过高、近期错误率过高或 TTFT 恶化时自动切到健康账号 |
+| 调度快照 | PostgreSQL 状态快照行内更新、定时整表刷新；Redis 调度字段合并为单次 pipeline |
+| 连接可靠性 | TLS 失败重建 Session 并有限重试；连接建立可有限重试；共享网络故障不再错误惩罚单个账号 |
+| 邮箱注册恢复 | YYDS 403 受限域名自动隔离并换域；隔离状态通过 Redis 跨 Worker 共享 |
+| 失效账号处理 | 连续 Access denied 硬禁用；长期探测失败降低恢复优先级；冷却/禁用账号不进入故障链 |
+| 运行可观测 | 请求级 `chain/try/pick/TTFT`，错误类型入 usage_events；提供有界 JSONL 运行采集器 |
+| 管理台 UI | 深浅主题、高密度导航、协议注册/导入导出独立页面、移动端横向导航、44px 触控目标、表单可访问名称 |
+| 静态资源 | 内容哈希 manifest 自动改写；构建时清理未引用旧哈希，避免缓存和部署版本混用 |
+| 单进程兼容 | `STORE_BACKEND=file` 不再误初始化 PostgreSQL，便于隔离测试和低资源应急运行 |
+| 开源卫生 | 私有部署与公开工作树分离；敏感文件忽略、公开树扫描、GitHub Actions 编译与回归门禁 |
+
+当前发布前基线：`scripts/benchmark_scheduler.py --accounts 1000 --iterations 1000` 的中位数约 `7.04ms`、P95 约 `11.68ms`；此前线上 513 账号热选链 P95 约 `8.07ms`、冷选链约 `27.09ms`。数据来自本机当前环境，仅用于回归对比，不代表所有机器和网络条件。
+
+实现与参数说明见 [`docs/SCHEDULER.md`](docs/SCHEDULER.md)，开源与私有部署隔离见 [`docs/OPEN_SOURCE.md`](docs/OPEN_SOURCE.md)。运行状态可使用：
+
+```bash
+python scripts/collect_runtime_health.py --duration 300 --interval 10 --output data/runtime-health.jsonl
+```
+
+下面的 GHCR 镜像属于上游基础版本；优化分支默认从当前源码构建，避免误运行未包含优化的上游镜像。
+
+[![Upstream GHCR](https://img.shields.io/badge/upstream-ghcr.io%2Fhm2899%2Fgrokcli--2api-blue)](https://github.com/users/HM2899/packages/container/package/grokcli-2api)
+[![Upstream Release](https://img.shields.io/github/v/release/HM2899/grokcli-2api?display_name=tag&label=upstream)](https://github.com/HM2899/grokcli-2api/releases)
 
 | 镜像（全小写） | 说明 |
 |----------------|------|
@@ -88,8 +124,8 @@
 ### 方式 A：Docker Compose（推荐）
 
 ```bash
-git clone https://github.com/HM2899/grokcli-2api.git
-cd grokcli-2api
+git clone --branch optimize/high-performance https://github.com/TTW-F/grokcli-2api-sub2api.git
+cd grokcli-2api-sub2api
 cp .env.example .env
 # 编辑 .env：至少改 GROK2API_ADMIN_PASSWORD；生产请改 Postgres 密码
 
@@ -151,9 +187,9 @@ DATABASE_URL=postgresql://grok2api:grok2api@postgres:5432/grok2api
 
 若你**确实**需要从宿主机连库调试，可在本地 `docker-compose.override.yml` 临时加 `ports`（该文件已 gitignore，勿提交）。
 
-### 方式 B：GHCR 镜像（注意小写）
+### 方式 B：上游 GHCR 基础镜像（注意小写）
 
-Docker / GHCR **镜像名必须全小写**。仓库 owner 可能是 `HM2899`，但拉取时要用：
+这一方式运行的是上游 v1.9.91，不包含本优化分支的未回流改动。Docker / GHCR **镜像名必须全小写**。仓库 owner 可能是 `HM2899`，但拉取时要用：
 
 ```text
 ghcr.io/hm2899/grokcli-2api
@@ -558,6 +594,8 @@ turnstile-solver/                        # 本地过盾（内联）
   - **轮询负载分散**：pick 时 soft-mark（in-flight + soft last_used），并发请求不再扎堆同一账号
   - Redis multi-worker 共享 inflight；file/单进程有本地 fallback；success/failure 释放；TTL 防泄漏
   - `least_used` / `random` / `round_robin` 排序均考虑 inflight；failover 切号时补 mark
+  - 大账号池调度增强：`O(n log k)` Top-K、Top-K 内加权无放回、错误率/TTFT EWMA、Redis Lua 原子并发槽、粘性过载逃逸
+  - 调度参数和实现边界见 [`docs/SCHEDULER.md`](docs/SCHEDULER.md)
   - 回归：`scripts/_test_rotation_load_spread.py`
   - 继承 v1.9.84：冷却池严格排除轮询
 - **v1.9.84**

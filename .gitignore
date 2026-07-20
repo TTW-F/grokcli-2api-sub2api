@@ -27,6 +27,14 @@ data/register_sso/
 docker-compose.override.yml
 grokcli-2api.env
 docker-rebuild.local.sh
+/private/
+/local/
+/*.private.*
+/*.secrets.*
+/GrokCli2Api.ps1
+/IP池 API 文档*.txt
+/IP池 API 文档*.md
+/README_集成说明.md
 
 # Local tooling / release pins
 .claude/

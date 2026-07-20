@@ -2,9 +2,8 @@
 <html lang="zh-CN">
 <head>
 
-  
   <script>
-  /* g2a-asset-boot v2: recover at most once; never spin-reload forever */
+  /* g2a-asset-boot v3 */
   (function () {
     var KEY = "g2a_asset_reload_at";
     function reloadedRecently() {
@@ -44,7 +43,6 @@
           };
         } catch (e) {}
       }
-      // Wait a tick for deferred scripts; do NOT auto-reload unless scripts truly missing after short wait.
       var tries = 0;
       function attempt() {
         tries += 1;
@@ -52,7 +50,7 @@
           try { G2A.auth.initLoginPage(); } catch (e) { show(String(e && e.message || e)); }
           return;
         }
-        if (tries < 20) { setTimeout(attempt, 50); return; } // ~1s wait for script parse
+        if (tries < 20) { setTimeout(attempt, 50); return; }
         show("登录脚本加载不完整。点击重试。");
       }
       attempt();
@@ -60,10 +58,7 @@
   })();
   </script>
 
-
-
   <script>
-    // g2a-paint-lock: keep first paint continuous; never leave a blank black document.
     (function () {
       try {
         var t = localStorage.getItem("g2a_theme");
@@ -72,37 +67,18 @@
         }
         document.documentElement.setAttribute("data-theme", t);
         document.documentElement.style.colorScheme = t;
-        document.documentElement.style.background = t === "light" ? "#f5f7fb" : "#0a0a0f";
+        document.documentElement.style.background = t === "light" ? "#f4f6f9" : "#0b0f14";
         var tok = localStorage.getItem("g2a_admin_token") || "";
         var ts = Number(localStorage.getItem("g2a_admin_token_ts") || 0) || 0;
         var grace = tok && ts && (Date.now() - ts) < 7 * 24 * 3600 * 1000;
         if (tok || grace) document.documentElement.classList.add("g2a-has-session");
       } catch (e) {}
-      // Safety: if soft-nav busy class somehow persisted via bfcache, clear on pageshow.
       window.addEventListener("pageshow", function () {
         try { document.body && document.body.classList.remove("g2a-softnav-busy"); } catch (_) {}
       });
-      // If scripts hang, unstick busy dimmer after 12s.
       setTimeout(function () {
         try { document.body && document.body.classList.remove("g2a-softnav-busy"); } catch (_) {}
       }, 12000);
-    })();
-  </script>
-
-  <script>
-    // Apply theme before paint to avoid flash.
-    (function () {
-      try {
-        var t = localStorage.getItem("g2a_theme");
-        if (t !== "light" && t !== "dark") {
-          t = (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) ? "light" : "dark";
-        }
-        document.documentElement.setAttribute("data-theme", t);
-        document.documentElement.style.colorScheme = t;
-        document.documentElement.style.background = t === "light" ? "#f5f7fb" : "#0a0a0f";
-      } catch (e) {
-        document.documentElement.setAttribute("data-theme", "dark");
-      }
     })();
   </script>
 
@@ -111,18 +87,49 @@
   <title>登录 · grokcli-2api</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/dist/admin-antd.1031c5bb2f.css" />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@shoelace-style/shoelace@2.20.1/cdn/themes/dark.css" id="sl-theme-dark" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@shoelace-style/shoelace@2.20.1/cdn/themes/light.css" id="sl-theme-light" disabled />
+  <script type="module" src="https://cdn.jsdelivr.net/npm/@shoelace-style/shoelace@2.20.1/cdn/shoelace-autoloader.js"></script>
+  <script>
+    // Sync Shoelace theme with g2a theme before paint.
+    (function () {
+      function syncSlTheme(t) {
+        var dark = document.getElementById("sl-theme-dark");
+        var light = document.getElementById("sl-theme-light");
+        if (!dark || !light) return;
+        var isLight = t === "light";
+        dark.disabled = isLight;
+        light.disabled = !isLight;
+        document.documentElement.classList.toggle("sl-theme-light", isLight);
+        document.documentElement.classList.toggle("sl-theme-dark", !isLight);
+      }
+      try {
+        var t = localStorage.getItem("g2a_theme");
+        if (t !== "light" && t !== "dark") {
+          t = (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) ? "light" : "dark";
+        }
+        syncSlTheme(t);
+      } catch (e) {}
+      window.__g2aSyncShoelaceTheme = syncSlTheme;
+    })();
+  </script>
+<link rel="stylesheet" href="/static/dist/admin-antd.493778dc0a.css" />
   <link rel="icon" href="/static/favicon.ico" type="image/x-icon" />
 </head>
 <body class="g2a-body g2a-login-body">
-  <div id="toast" class="g2a-message"></div>
-  <div style="position:fixed;top:16px;right:16px;z-index:30"><button type="button" class="g2a-theme-toggle" data-theme-toggle aria-label="切换主题"><span class="ico">☀️</span><span class="label">白天</span></button></div>
+  <div id="toast" class="g2a-message" role="status" aria-live="polite"></div>
+  <div class="g2a-login-theme">
+    <button type="button" class="g2a-theme-toggle" data-theme-toggle aria-label="切换主题">
+      <span class="ico g2a-ico" data-icon="sun" aria-hidden="true"></span>
+      <span class="label">白天</span>
+    </button>
+  </div>
 
   <div id="boot-view" class="g2a-login-screen">
     <div class="g2a-login-panel g2a-card">
       <div class="g2a-login-brand">
-        <div class="g2a-logo g2a-logo-lg">G</div>
+        <div class="g2a-logo g2a-logo-lg" aria-hidden="true">G</div>
         <div>
           <div class="g2a-brand-title">grokcli-2api</div>
           <div class="g2a-brand-sub">OpenAI · Anthropic 兼容网关</div>
@@ -142,7 +149,7 @@
   <div id="auth-view" class="g2a-login-screen hidden">
     <div class="g2a-login-panel g2a-card">
       <div class="g2a-login-brand">
-        <div class="g2a-logo g2a-logo-lg">G</div>
+        <div class="g2a-logo g2a-logo-lg" aria-hidden="true">G</div>
         <div>
           <div class="g2a-brand-title">grokcli-2api</div>
           <div class="g2a-brand-sub">管理台鉴权入口</div>
@@ -171,10 +178,10 @@
     </div>
   </div>
 
-  <script src="/static/dist/utils.360f09cd20.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
-  <script src="/static/dist/api.c4edde3d16.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
-  <script src="/static/dist/state.da9974e23b.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
-  <script src="/static/dist/auth.fa7b1e0e4d.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
+  <script src="/static/dist/utils.47ebacfce8.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
+  <script src="/static/dist/api.3dc0e85641.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
+  <script src="/static/dist/state.5846ce62e4.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
+  <script src="/static/dist/auth.539061a1a7.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
   <script>document.addEventListener("DOMContentLoaded", function(){ window.__g2aBootLogin && __g2aBootLogin(); });</script>
 </body>
 </html>

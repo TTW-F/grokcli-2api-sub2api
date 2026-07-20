@@ -77,7 +77,8 @@ RUN python -m camoufox fetch \
     && python -m patchright install chromium || true
 
 COPY . /app
-RUN chmod +x /app/entrypoint.sh \
+RUN sed -i 's/\r$//' /app/entrypoint.sh \
+    && chmod +x /app/entrypoint.sh \
     && mkdir -p /app/turnstile-solver/logs /app/turnstile-solver/keys \
     && test -f /app/grok-build-auth/xconsole_client/client.py \
     && test -f /app/grok2api/app.py \

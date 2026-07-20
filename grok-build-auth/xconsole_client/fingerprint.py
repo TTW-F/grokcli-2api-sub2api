@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import time
 from typing import Dict, List, Optional, Tuple
 
 try:
@@ -36,6 +37,8 @@ DEFAULT_IMPERSONATE = "chrome131"
 DEFAULT_HTTP_VERSION = "v2"  # curl_cffi: "v2" or "v3" — accounts.x.ai serves HTTP/2
 DEFAULT_ACCEPT_ENCODING = "gzip, deflate, br, zstd"
 DEFAULT_JA3: Optional[str] = None  # let curl_cffi derive from impersonate target
+DEFAULT_TLS_RETRIES = 2
+DEFAULT_TLS_RETRY_BACKOFF = (0.4, 1.0)
 
 
 class FingerprintTransport:
@@ -57,6 +60,7 @@ class FingerprintTransport:
         timeout: float = 30.0,
         debug: bool = False,
         proxy: Optional[str] = None,
+        tls_retries: int = DEFAULT_TLS_RETRIES,
     ):
         if not _HAS_CURL_CFFI:
             raise RuntimeError(
@@ -67,21 +71,49 @@ class FingerprintTransport:
         self._timeout = timeout
         self._debug = debug
         self._proxy = (proxy or "").strip() or None
-        # A new Session per client. The browser-equivalent fingerprint is
-        # established by `impersonate=`; it is fixed for the session's life.
-        self._session = cc_requests.Session(
-            impersonate=impersonate,
-            http_version=http_version,
+        self._accept_encoding = accept_encoding
+        self._tls_retries = max(0, int(tls_retries))
+        self._session = self._create_session()
+
+    def _create_session(self, cookies=None):
+        """Create a fresh curl session and optionally carry over cookies."""
+        session = cc_requests.Session(
+            impersonate=self._impersonate,
+            http_version=self._http_version,
             ja3=DEFAULT_JA3,
         )
-        # Make sure default Accept-Encoding is exactly the Chrome order.
-        self._session.headers["accept-encoding"] = accept_encoding
-        # Apply proxy if provided (was previously accepted but ignored).
+        session.headers["accept-encoding"] = self._accept_encoding
         if self._proxy:
-            self._session.proxies = {
-                "http": self._proxy,
-                "https": self._proxy,
-            }
+            session.proxies = {"http": self._proxy, "https": self._proxy}
+        if cookies is not None:
+            try:
+                session.cookies.update(cookies)
+            except Exception:
+                # Cookie transfer is best effort; a failed copy must not hide
+                # the original TLS failure or prevent the fresh handshake.
+                pass
+        return session
+
+    @staticmethod
+    def _is_transient_tls_error(exc: Exception) -> bool:
+        message = str(exc).lower()
+        return any(
+            marker in message
+            for marker in (
+                "curl: (35)",
+                "tls connect error",
+                "openssl_internal:invalid library",
+                "ssl_connect",
+            )
+        )
+
+    def _rebuild_session(self) -> None:
+        old = self._session
+        self._session = self._create_session(getattr(old, "cookies", None))
+        try:
+            old.close()
+        except Exception:
+            pass
 
     # ----------------------------------------------------------------- transport
     def request(
@@ -113,7 +145,23 @@ class FingerprintTransport:
         }
         if self._proxy:
             req_kwargs["proxies"] = {"http": self._proxy, "https": self._proxy}
-        resp = self._session.request(**req_kwargs)
+        for attempt in range(self._tls_retries + 1):
+            try:
+                resp = self._session.request(**req_kwargs)
+                break
+            except Exception as exc:
+                if attempt >= self._tls_retries or not self._is_transient_tls_error(exc):
+                    raise
+                self._rebuild_session()
+                delay = DEFAULT_TLS_RETRY_BACKOFF[
+                    min(attempt, len(DEFAULT_TLS_RETRY_BACKOFF) - 1)
+                ]
+                if self._debug:
+                    print(
+                        f"  [tls-retry] {method} {url} attempt={attempt + 1} "
+                        f"rebuilding session; sleep={delay:.1f}s"
+                    )
+                time.sleep(delay)
         status = resp.status_code
         raw = resp.content
         # Defensive: if server sent gzip but curl didn't decode, do it here.

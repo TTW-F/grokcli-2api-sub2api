@@ -220,6 +220,18 @@ def database_url() -> str:
 
 
 def pg_enabled() -> bool:
+    # File mode is an explicit local escape hatch. Do not even initialize a
+    # PostgreSQL pool when a default DATABASE_URL happens to be present.
+    try:
+        import grok2api.config as _cfg
+
+        backend = str(
+            getattr(_cfg, "STORE_BACKEND", "hybrid") or "hybrid"
+        ).lower()
+        if backend == "file":
+            return False
+    except Exception:
+        pass
     if not database_url():
         return False
     try:

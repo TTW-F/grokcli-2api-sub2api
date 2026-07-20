@@ -1,8 +1,8 @@
 {
-  "utils.js": "/static/dist/utils.360f09cd20.js",
-  "api.js": "/static/dist/api.c4edde3d16.js",
-  "state.js": "/static/dist/state.da9974e23b.js",
-  "auth.js": "/static/dist/auth.fa7b1e0e4d.js",
-  "core.js": "/static/dist/core.d60204b9f3.js",
-  "admin-antd.css": "/static/dist/admin-antd.1031c5bb2f.css"
+  "utils.js": "/static/dist/utils.47ebacfce8.js",
+  "api.js": "/static/dist/api.3dc0e85641.js",
+  "state.js": "/static/dist/state.5846ce62e4.js",
+  "auth.js": "/static/dist/auth.539061a1a7.js",
+  "core.js": "/static/dist/core.2f77b57905.js",
+  "admin-antd.css": "/static/dist/admin-antd.493778dc0a.css"
 }

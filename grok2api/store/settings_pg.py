@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
 import time
 from typing import Any
 
@@ -226,23 +228,28 @@ def _row_to_meta(r) -> dict[str, Any]:
 
 _pool_state_cache: dict[str, Any] | None = None
 _pool_state_cache_at = 0.0
-_POOL_STATE_CACHE_TTL = 1.5
+_pool_state_cache_lock = threading.RLock()
+_POOL_STATE_CACHE_TTL = max(
+    1.0, float(os.getenv("GROK2API_POOL_SNAPSHOT_TTL", "5.0") or 5.0)
+)
 
 
 def invalidate_pool_state_cache() -> None:
     global _pool_state_cache, _pool_state_cache_at
-    _pool_state_cache = None
-    _pool_state_cache_at = 0.0
+    with _pool_state_cache_lock:
+        _pool_state_cache = None
+        _pool_state_cache_at = 0.0
 
 
 def get_cached_account_pool_state() -> dict[str, Any] | None:
     """Return warm process-local pool-state cache only (no DB)."""
     now = time.time()
-    if (
-        _pool_state_cache is not None
-        and now - _pool_state_cache_at < _POOL_STATE_CACHE_TTL
-    ):
-        return dict(_pool_state_cache)
+    with _pool_state_cache_lock:
+        if (
+            _pool_state_cache is not None
+            and now - _pool_state_cache_at < _POOL_STATE_CACHE_TTL
+        ):
+            return dict(_pool_state_cache)
     return None
 
 
@@ -264,8 +271,9 @@ def get_account_pool_state() -> dict[str, Any]:
             )
             for r in cur.fetchall():
                 out[str(r[0])] = _row_to_meta(r)
-    _pool_state_cache = out
-    _pool_state_cache_at = time.time()
+    with _pool_state_cache_lock:
+        _pool_state_cache = out
+        _pool_state_cache_at = time.time()
     return dict(out)
 
 
@@ -278,18 +286,19 @@ def get_pool_meta_many(account_ids: list[str]) -> dict[str, Any]:
         return {}
     # Prefer warm full-state cache for single/few lookups (sticky TTFT path).
     now = time.time()
-    if (
-        _pool_state_cache is not None
-        and now - _pool_state_cache_at < _POOL_STATE_CACHE_TTL
-        and len(ids) <= 8
-    ):
-        out_cached: dict[str, Any] = {}
-        for aid in ids:
-            m = _pool_state_cache.get(aid)
-            if isinstance(m, dict):
-                out_cached[aid] = dict(m)
-        if len(out_cached) == len(ids):
-            return out_cached
+    with _pool_state_cache_lock:
+        if (
+            _pool_state_cache is not None
+            and now - _pool_state_cache_at < _POOL_STATE_CACHE_TTL
+            and len(ids) <= 8
+        ):
+            out_cached: dict[str, Any] = {}
+            for aid in ids:
+                m = _pool_state_cache.get(aid)
+                if isinstance(m, dict):
+                    out_cached[aid] = dict(m)
+            if len(out_cached) == len(ids):
+                return out_cached
     out: dict[str, Any] = {}
     with connection() as conn:
         with conn.cursor() as cur:
@@ -314,12 +323,13 @@ def get_pool_meta(account_id: str) -> dict[str, Any]:
     if not aid:
         return {}
     now = time.time()
-    if (
-        _pool_state_cache is not None
-        and now - _pool_state_cache_at < _POOL_STATE_CACHE_TTL
-    ):
-        m = _pool_state_cache.get(aid)
-        return dict(m) if isinstance(m, dict) else {}
+    with _pool_state_cache_lock:
+        if (
+            _pool_state_cache is not None
+            and now - _pool_state_cache_at < _POOL_STATE_CACHE_TTL
+        ):
+            m = _pool_state_cache.get(aid)
+            return dict(m) if isinstance(m, dict) else {}
     with connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -559,7 +569,12 @@ def patch_pool_meta(account_id: str, patch: dict[str, Any]) -> dict[str, Any]:
             meta["pool_status"] = _derive_pool_status(meta)
             _upsert_pool(cur, account_id, meta, preserve_active_cooldown=False)
         conn.commit()
-    invalidate_pool_state_cache()
+    global _pool_state_cache
+    with _pool_state_cache_lock:
+        if _pool_state_cache is not None:
+            updated_cache = dict(_pool_state_cache)
+            updated_cache[account_id] = dict(meta)
+            _pool_state_cache = updated_cache
     return meta
 
 

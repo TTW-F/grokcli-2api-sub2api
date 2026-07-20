@@ -6,6 +6,9 @@ All accounts are equal — there is no primary/preferred account.
 from __future__ import annotations
 
 import json
+import heapq
+import math
+import os
 import random
 import re
 import threading
@@ -92,6 +95,25 @@ DURABLE_MODEL_BLOCK_TTL = 3600.0
 # Keep short for TTFT: long chains mainly help after first failure, but inflate
 # pick work / sticky reordering on every request for large pools.
 MAX_FAILOVER_ATTEMPTS = 4
+LEAST_USED_FULL_SCAN_MAX = 2000
+LEAST_USED_LARGE_POOL_WINDOW = 256
+SCHEDULER_TOP_K = max(4, int(os.getenv("GROK2API_SCHED_TOP_K", "12") or 12))
+ACCOUNT_MAX_INFLIGHT = max(
+    1, int(os.getenv("GROK2API_ACCOUNT_MAX_INFLIGHT", "6") or 6)
+)
+STICKY_MAX_INFLIGHT = max(
+    1, int(os.getenv("GROK2API_STICKY_MAX_INFLIGHT", "4") or 4)
+)
+STICKY_MAX_ERROR_EWMA = min(
+    1.0,
+    max(0.0, float(os.getenv("GROK2API_STICKY_MAX_ERROR_EWMA", "0.35") or 0.35)),
+)
+STICKY_MAX_TTFT_MS = max(
+    1000.0, float(os.getenv("GROK2API_STICKY_MAX_TTFT_MS", "15000") or 15000)
+)
+RUNTIME_QUALITY_MAX_AGE_SEC = max(
+    60, int(os.getenv("GROK2API_RUNTIME_QUALITY_TTL_SEC", "3600") or 3600)
+)
 COOLDOWN_MAX = 600.0  # hard ceiling for any adaptive cooldown
 COOLDOWN_JITTER_RATIO = 0.15  # +/-15% jitter to desync herd recovery
 # Probe / request fail streak → temporary kick, then hard disable from pool.
@@ -115,6 +137,12 @@ PROBE_ONLY_COOLDOWN_RECOVERY = True
 # Free-usage "没额度" uses this so the account is hard-kicked out of rotation
 # until probe/admin clear — not a soft 15m self-recover.
 PROBE_HOLD_COOLDOWN_SEC = 365.0 * 24.0 * 3600.0
+
+_HARD_AUTH_PROBE_RE = re.compile(
+    r"access\s+denied|unauthorized|invalid[_ -]?(token|session)|"
+    r"authentication\s+(failed|required)|token\s+(expired|revoked)",
+    re.IGNORECASE,
+)
 
 _lock = threading.RLock()
 _rr_index = 0
@@ -1440,9 +1468,11 @@ def _health_penalty(meta: dict[str, Any], *, inflight: int = 0) -> float:
 # Process-local fallback when Redis is off (single-worker / file mode).
 _local_inflight: dict[str, tuple[int, float]] = {}  # id -> (count, expire_ts)
 _local_soft_used: dict[str, float] = {}
+_local_runtime_quality: dict[str, dict[str, float]] = {}
 _local_spread_lock = threading.Lock()
 _LOCAL_INFLIGHT_TTL = 90.0
 _LOCAL_SOFT_USED_TTL = 45.0
+_RUNTIME_EWMA_ALPHA = 0.2
 
 
 def _local_spread_purge(now: float | None = None) -> None:
@@ -1451,6 +1481,13 @@ def _local_spread_purge(now: float | None = None) -> None:
     for k in dead:
         _local_inflight.pop(k, None)
     # soft_used entries older than TTL drop out via effective comparison only
+    stale_quality = [
+        k
+        for k, item in _local_runtime_quality.items()
+        if t - float(item.get("updated_at") or 0) > RUNTIME_QUALITY_MAX_AGE_SEC
+    ]
+    for k in stale_quality:
+        _local_runtime_quality.pop(k, None)
 
 
 def _load_spread_hints(
@@ -1488,6 +1525,168 @@ def _load_spread_hints(
                 if su > prev:
                     soft_used[aid] = su
     return inflight, soft_used
+
+
+def _load_runtime_quality(
+    account_ids: list[str],
+) -> dict[str, dict[str, float | int]]:
+    quality: dict[str, dict[str, float | int]] = {}
+    if not account_ids:
+        return quality
+    try:
+        from grok2api.store.pool_redis import get_runtime_quality_many
+
+        quality = get_runtime_quality_many(
+            account_ids, max_age_sec=RUNTIME_QUALITY_MAX_AGE_SEC
+        ) or {}
+    except Exception:
+        pass
+    now = time.time()
+    with _local_spread_lock:
+        _local_spread_purge(now)
+        for aid in account_ids:
+            local = _local_runtime_quality.get(aid)
+            if not local:
+                continue
+            remote = quality.get(aid)
+            if not remote or float(local.get("updated_at") or 0) >= float(
+                remote.get("updated_at") or 0
+            ):
+                quality[aid] = dict(local)
+    return quality
+
+
+def _load_scheduler_hints(
+    account_ids: list[str],
+) -> tuple[
+    dict[str, int],
+    dict[str, float],
+    dict[str, dict[str, float | int]],
+    dict[str, float],
+]:
+    """Load all cross-worker scheduling hints with one Redis pipeline."""
+    combined = None
+    try:
+        from grok2api.store.pool_redis import get_scheduler_hints_many
+
+        combined = get_scheduler_hints_many(
+            account_ids, quality_max_age_sec=RUNTIME_QUALITY_MAX_AGE_SEC
+        )
+    except Exception:
+        combined = None
+    if combined is None:
+        inflight, soft_used = _load_spread_hints(account_ids)
+        return inflight, soft_used, _load_runtime_quality(account_ids), {}
+
+    inflight, soft_used, quality, cooldown = combined
+    now = time.time()
+    with _local_spread_lock:
+        _local_spread_purge(now)
+        for aid in account_ids:
+            local_inflight = _local_inflight.get(aid)
+            if local_inflight and local_inflight[1] > now:
+                inflight[aid] = max(
+                    int(inflight.get(aid) or 0), int(local_inflight[0])
+                )
+            local_used = _local_soft_used.get(aid)
+            if local_used and now - local_used <= _LOCAL_SOFT_USED_TTL:
+                soft_used[aid] = max(
+                    float(soft_used.get(aid) or 0.0), float(local_used)
+                )
+            local_quality = _local_runtime_quality.get(aid)
+            remote_quality = quality.get(aid)
+            if local_quality and (
+                not remote_quality
+                or float(local_quality.get("updated_at") or 0)
+                >= float(remote_quality.get("updated_at") or 0)
+            ):
+                quality[aid] = dict(local_quality)
+    return inflight, soft_used, quality, cooldown
+
+
+def _report_runtime_result(
+    account_id: str,
+    *,
+    success: bool,
+    ttft_ms: float | int | None = None,
+) -> None:
+    now = time.time()
+    sample = 0.0 if success else 1.0
+    with _local_spread_lock:
+        previous = _local_runtime_quality.get(account_id) or {}
+        samples = int(previous.get("samples") or 0)
+        previous_error = previous.get("error_ewma")
+        error_ewma = sample
+        if previous_error is not None:
+            error_ewma = (
+                _RUNTIME_EWMA_ALPHA * sample
+                + (1.0 - _RUNTIME_EWMA_ALPHA) * float(previous_error)
+            )
+        item = dict(previous)
+        item.update(
+            {
+                "error_ewma": error_ewma,
+                "samples": float(samples + 1),
+                "updated_at": now,
+            }
+        )
+        if ttft_ms is not None:
+            try:
+                ttft_sample = max(0.0, float(ttft_ms))
+                previous_ttft = previous.get("ttft_ewma")
+                item["ttft_ewma"] = ttft_sample
+                if previous_ttft is not None:
+                    item["ttft_ewma"] = (
+                        _RUNTIME_EWMA_ALPHA * ttft_sample
+                        + (1.0 - _RUNTIME_EWMA_ALPHA) * float(previous_ttft)
+                    )
+            except (TypeError, ValueError):
+                pass
+        _local_runtime_quality[account_id] = item
+    try:
+        from grok2api.store.pool_redis import report_runtime_result
+
+        report_runtime_result(account_id, success=success, ttft_ms=ttft_ms)
+    except Exception:
+        pass
+
+
+def _try_reserve_account_pick(account_id: str, *, max_inflight: int) -> bool:
+    """Reserve a pick with a Redis-atomic cap and a local fallback."""
+    if not account_id:
+        return False
+    redis_result: bool | None = None
+    try:
+        from grok2api.store.pool_redis import try_reserve_inflight
+
+        redis_result = try_reserve_inflight(
+            account_id, max_inflight=max(1, int(max_inflight))
+        )
+    except Exception:
+        redis_result = None
+    if redis_result is False:
+        return False
+
+    now = time.time()
+    with _local_spread_lock:
+        _local_spread_purge(now)
+        count, expires = _local_inflight.get(account_id, (0, 0.0))
+        if expires <= now:
+            count = 0
+        if redis_result is None and count >= max(1, int(max_inflight)):
+            return False
+        _local_inflight[account_id] = (
+            int(count) + 1,
+            now + _LOCAL_INFLIGHT_TTL,
+        )
+        _local_soft_used[account_id] = now
+    try:
+        from grok2api.store.pool_redis import mark_soft_used
+
+        mark_soft_used(account_id)
+    except Exception:
+        pass
+    return True
 
 
 def _effective_last_used(meta: dict[str, Any], soft_ts: float | None) -> float:
@@ -1738,7 +1937,12 @@ def acquire(
     return out
 
 
-def report_success(account_id: str | None, *, model: str | None = None) -> None:
+def report_success(
+    account_id: str | None,
+    *,
+    model: str | None = None,
+    ttft_ms: float | int | None = None,
+) -> None:
     """Record a successful live request.
 
     Policy: free-usage / temp cooldown stays until the next successful **probe**
@@ -1748,6 +1952,7 @@ def report_success(account_id: str | None, *, model: str | None = None) -> None:
     if not account_id:
         return
     release_account_pick(account_id)
+    _report_runtime_result(account_id, success=True, ttft_ms=ttft_ms)
     try:
         meta = get_account_pool_meta(account_id) or {}
     except Exception:
@@ -1814,6 +2019,7 @@ def report_failure(
         return None
 
     release_account_pick(account_id)
+    _report_runtime_result(account_id, success=False)
 
     # Read streak before writing so adaptive cooldown can scale.
     state = get_account_pool_state()
@@ -2587,6 +2793,85 @@ def _ensure_fresh_creds(
         return creds
 
 
+def _runtime_quality_penalty(quality: dict[str, float | int] | None) -> float:
+    if not quality:
+        return 0.0
+    samples = max(0, int(quality.get("samples") or 0))
+    confidence = min(1.0, samples / 5.0)
+    error_rate = min(1.0, max(0.0, float(quality.get("error_ewma") or 0.0)))
+    penalty = error_rate * 12.0 * confidence
+    try:
+        ttft = max(0.0, float(quality.get("ttft_ewma") or 0.0))
+    except (TypeError, ValueError):
+        ttft = 0.0
+    if ttft > 0:
+        penalty += min(8.0, math.log1p(ttft / 3000.0) * 2.0) * confidence
+    return penalty
+
+
+def _weighted_scheduler_order(
+    candidates: list[GrokCredentials],
+    *,
+    mode: str,
+    meta_by_id: dict[str, dict[str, Any]],
+    inflight_map: dict[str, int],
+    soft_used_map: dict[str, float],
+    quality_map: dict[str, dict[str, float | int]],
+    top_k: int,
+) -> list[GrokCredentials]:
+    """Return a randomized Top-K order without sorting the entire pool."""
+    if not candidates:
+        return []
+    request_floor = min(
+        int((meta_by_id.get(c.auth_key or "") or {}).get("request_count") or 0)
+        for c in candidates
+    )
+    last_used_values = [
+        _effective_last_used(
+            meta_by_id.get(c.auth_key or "") or {},
+            soft_used_map.get(c.auth_key or ""),
+        )
+        for c in candidates
+    ]
+    newest_last_used = max(last_used_values, default=0.0)
+    position = {id(c): idx for idx, c in enumerate(candidates)}
+
+    def score(c: GrokCredentials) -> float:
+        aid = c.auth_key or ""
+        meta = meta_by_id.get(aid) or {}
+        inflight = max(0, int(inflight_map.get(aid) or 0))
+        requests = max(0, int(meta.get("request_count") or 0))
+        value = _health_penalty(meta, inflight=0) + inflight * 3.5
+        value += _runtime_quality_penalty(quality_map.get(aid))
+        request_gap = max(0, requests - request_floor)
+        if mode == "least_used":
+            value += min(8.0, math.log1p(request_gap) * 1.2)
+        elif mode == "round_robin":
+            value += min(4.0, position.get(id(c), 0) * 0.08)
+        else:
+            value += min(2.0, math.log1p(request_gap) * 0.25)
+        last_used = _effective_last_used(meta, soft_used_map.get(aid))
+        if newest_last_used > 0 and last_used > 0:
+            age = max(0.0, newest_last_used - last_used)
+            value += max(0.0, 1.5 - min(1.5, age / 30.0))
+        return value
+
+    count = min(len(candidates), max(1, int(top_k)))
+    top = heapq.nsmallest(count, candidates, key=score)
+    scored = [(c, score(c)) for c in top]
+    minimum = min((item[1] for item in scored), default=0.0)
+    ordered: list[GrokCredentials] = []
+    while scored:
+        weights = [
+            max(0.05, math.exp(-max(0.0, value - minimum) / 3.0))
+            for _candidate, value in scored
+        ]
+        picked_index = random.choices(range(len(scored)), weights=weights, k=1)[0]
+        picked, _value = scored.pop(picked_index)
+        ordered.append(picked)
+    return ordered
+
+
 def try_acquire_sequence(
     max_attempts: int | None = None,
     *,
@@ -2643,6 +2928,34 @@ def try_acquire_sequence(
                 and bool(sticky.token)
             )
             if sticky_ready:
+                sticky_id = sticky.auth_key or ""
+                (
+                    sticky_inflight,
+                    _sticky_soft,
+                    sticky_quality_map,
+                    sticky_cooldown,
+                ) = _load_scheduler_hints([sticky_id])
+                sticky_quality = sticky_quality_map.get(sticky_id) or {}
+                samples = int(sticky_quality.get("samples") or 0)
+                sticky_ready = bool(
+                    int(sticky_inflight.get(sticky_id) or 0) < STICKY_MAX_INFLIGHT
+                    and float(sticky_cooldown.get(sticky_id) or 0.0) <= _now()
+                    and not (
+                        samples >= 3
+                        and float(sticky_quality.get("error_ewma") or 0.0)
+                        >= STICKY_MAX_ERROR_EWMA
+                    )
+                    and not (
+                        samples >= 3
+                        and float(sticky_quality.get("ttft_ewma") or 0.0)
+                        >= STICKY_MAX_TTFT_MS
+                    )
+                )
+            if sticky_ready:
+                sticky_ready = _try_reserve_account_pick(
+                    sticky.auth_key or "", max_inflight=STICKY_MAX_INFLIGHT
+                )
+            if sticky_ready:
                 first = sticky
                 # Optional backups only from warm live-creds cache. Never
                 # rebuild full pool / full pool-state just for backups.
@@ -2659,9 +2972,11 @@ def try_acquire_sequence(
                         ) or []
                         sticky_id = first.auth_key or ""
                         sticky_uid = first.user_id or ""
-                        # Prefer warm full pool-state cache when present;
-                        # otherwise treat missing backup meta as enabled.
+                        # Prefer warm full pool-state cache. When it expired,
+                        # hydrate a bounded backup window so cooling accounts
+                        # never leak into the sticky failover chain.
                         warm_state = get_cached_account_pool_state() or {}
+                        backup_candidates: list[GrokCredentials] = []
                         for c in cached:
                             if not c or not c.auth_key:
                                 continue
@@ -2677,26 +2992,44 @@ def try_acquire_sequence(
                             # Backups must already be fresh — no OIDC here.
                             if c.expired:
                                 continue
-                            if warm_state:
-                                meta = _pool_meta(
-                                    c.auth_key or "",
-                                    warm_state,
-                                    redis_overlay=False,
-                                )
-                                if not meta.get("enabled", True):
-                                    continue
-                                if is_in_cooldown(meta):
-                                    continue
-                                if model and is_model_blocked(
-                                    c.auth_key or "",
-                                    model,
-                                    warm_state,
-                                    meta=meta,
-                                ):
-                                    continue
-                            backups.append(c)
-                            if len(backups) >= max(0, limit - 1):
+                            backup_candidates.append(c)
+                            if len(backup_candidates) >= max(24, (limit - 1) * 8):
                                 break
+                        if backup_candidates and not warm_state:
+                            ids = [c.auth_key or "" for c in backup_candidates]
+                            warm_state = get_account_pool_meta_many(ids) or {}
+                        healthy_backups: list[GrokCredentials] = []
+                        if not warm_state:
+                            return [first]
+                        for c in backup_candidates:
+                            meta = _pool_meta(
+                                c.auth_key or "", warm_state, redis_overlay=False
+                            )
+                            if not meta.get("enabled", True):
+                                continue
+                            if meta.get("disabled_for_quota") or is_in_cooldown(meta):
+                                continue
+                            if model and is_model_blocked(
+                                c.auth_key or "", model, warm_state, meta=meta
+                            ):
+                                continue
+                            healthy_backups.append(c)
+                        healthy_backups.sort(
+                            key=lambda c: (
+                                _health_penalty(
+                                    _pool_meta(
+                                        c.auth_key or "", warm_state, redis_overlay=False
+                                    )
+                                ),
+                                int(
+                                    _pool_meta(
+                                        c.auth_key or "", warm_state, redis_overlay=False
+                                    ).get("request_count")
+                                    or 0
+                                ),
+                            )
+                        )
+                        backups = healthy_backups[: max(0, limit - 1)]
                 except Exception:
                     backups = []
                 return [first] + backups
@@ -2706,12 +3039,19 @@ def try_acquire_sequence(
     # cold-path pick cost (~200–350ms) and must not run on every request.
     state = get_cached_account_pool_state()
     state_is_partial = False
-    if state is None:
+    # Reliability-first least-used needs a global view. For normal-sized pools,
+    # one cached full-state read avoids permanently pinning selection to the
+    # first credential window. Sticky requests still use the O(1) fast path.
+    all_live = list_live_credentials(include_expired=True, auto_refresh=False)
+    if (
+        mode == "least_used"
+        and len(all_live) <= LEAST_USED_FULL_SCAN_MAX
+        and state is None
+    ):
+        state = get_account_pool_state()
+    if not state:
         state = {}
         state_is_partial = True
-    # Request rotation only uses non-expired credentials. Background/manual token
-    # maintainer owns expired-account renewal and SSO fallback.
-    all_live = list_live_credentials(include_expired=True, auto_refresh=False)
 
     def _usable(c: GrokCredentials) -> bool:
         return not c.expired
@@ -2777,8 +3117,26 @@ def try_acquire_sequence(
                     c for c in pool_window if c not in sticky_w
                 ]
     else:
-        # least_used benefits from a larger sample but still not the full 1k+.
-        pool_window = pool_order[: min(len(pool_order), max(window_n, 64))]
+        if len(pool_order) <= LEAST_USED_FULL_SCAN_MAX:
+            pool_window = pool_order
+        else:
+            # Very large pools use a rotating bounded window to keep selection
+            # latency predictable while ensuring every account is considered.
+            large_n = min(
+                len(pool_order),
+                max(window_n, LEAST_USED_LARGE_POOL_WINDOW),
+            )
+            start = 0
+            try:
+                from grok2api.store.pool_redis import rr_next
+
+                cursor = rr_next()
+                if cursor is not None:
+                    start = (int(cursor) * large_n) % len(pool_order)
+            except Exception:
+                pass
+            rotated = pool_order[start:] + pool_order[:start]
+            pool_window = rotated[:large_n]
 
     if state_is_partial and pool_window:
         try:
@@ -2891,48 +3249,29 @@ def try_acquire_sequence(
     # Concurrent load-spread hints (Redis). Empty maps when Redis is off —
     # ordering then falls back to durable counters only.
     spread_ids = [c.auth_key or "" for c in enabled if c.auth_key]
-    inflight_map, soft_used_map = _load_spread_hints(spread_ids)
-
-    def ready_key(c: GrokCredentials) -> tuple[float, int, float]:
-        meta = _meta(c)
-        aid = c.auth_key or ""
-        infl = int(inflight_map.get(aid) or 0)
-        used = int(meta.get("request_count") or 0) + infl * 2
-        last = _effective_last_used(meta, soft_used_map.get(aid))
-        health = _health_penalty(meta, inflight=infl)
-        if mode == "least_used":
-            return (health, used, last)
-        return (health, infl, last)
-
-    if mode == "random":
-        ordered = list(enabled)
-        random.shuffle(ordered)
-        ordered.sort(
-            key=lambda c: _health_penalty(
-                _meta(c),
-                inflight=int(inflight_map.get(c.auth_key or "") or 0),
-            )
-        )
-    elif mode == "least_used":
-        ordered = sorted(enabled, key=ready_key)
-    else:  # round_robin — window already rotated; prefer healthier + less busy
-        if not enabled:
-            return []
-        pos = {id(c): i for i, c in enumerate(enabled)}
-        ordered = sorted(
-            enabled,
-            key=lambda c: (
-                int(
-                    _health_penalty(
-                        _meta(c),
-                        inflight=int(inflight_map.get(c.auth_key or "") or 0),
-                    )
-                    // 3
-                ),
-                int(inflight_map.get(c.auth_key or "") or 0),
-                pos.get(id(c), 0),
-            ),
-        )
+    (
+        inflight_map,
+        soft_used_map,
+        quality_map,
+        redis_cooldown_map,
+    ) = _load_scheduler_hints(spread_ids)
+    now = _now()
+    enabled = [
+        c
+        for c in enabled
+        if float(redis_cooldown_map.get(c.auth_key or "") or 0.0) <= now
+    ]
+    if spread_ids and not enabled and redis_cooldown_map:
+        raise AuthError("No eligible accounts (all candidates are in shared cooldown)")
+    ordered = _weighted_scheduler_order(
+        enabled,
+        mode=mode,
+        meta_by_id=meta_by_id,
+        inflight_map=inflight_map,
+        soft_used_map=soft_used_map,
+        quality_map=quality_map,
+        top_k=max(SCHEDULER_TOP_K, limit_target * 2),
+    )
 
     # Conversation affinity: pin multi-turn chat to same account first only when ready.
     # Cooling sticky accounts are already excluded from ``enabled`` — do not
@@ -2949,6 +3288,9 @@ def try_acquire_sequence(
                 rest.append(c)
         if sticky:
             sm = _meta(sticky[0])
+            sticky_id = sticky[0].auth_key or ""
+            sticky_quality = quality_map.get(sticky_id) or {}
+            sticky_samples = int(sticky_quality.get("samples") or 0)
             sticky_blocked = bool(
                 model
                 and is_model_blocked(
@@ -2958,11 +3300,39 @@ def try_acquire_sequence(
             if (
                 sticky_blocked
                 or int(sm.get("consecutive_fails") or 0) >= 2
+                or int(inflight_map.get(sticky_id) or 0) >= STICKY_MAX_INFLIGHT
+                or (
+                    sticky_samples >= 3
+                    and float(sticky_quality.get("error_ewma") or 0.0)
+                    >= STICKY_MAX_ERROR_EWMA
+                )
+                or (
+                    sticky_samples >= 3
+                    and float(sticky_quality.get("ttft_ewma") or 0.0)
+                    >= STICKY_MAX_TTFT_MS
+                )
                 or sticky[0].expired
             ):
                 ordered = rest + sticky
             else:
                 ordered = sticky + rest
+
+    # Reserve only the head account. Redis Lua makes this check-and-increment
+    # atomic across workers; tails reserve later only if failover actually runs.
+    reserved_index: int | None = None
+    for index, candidate in enumerate(ordered):
+        if _try_reserve_account_pick(
+            candidate.auth_key or "", max_inflight=ACCOUNT_MAX_INFLIGHT
+        ):
+            reserved_index = index
+            break
+    if reserved_index is not None and reserved_index > 0:
+        reserved = ordered.pop(reserved_index)
+        ordered.insert(0, reserved)
+    elif reserved_index is None and ordered:
+        # All accounts are at the soft cap. Keep availability by allowing the
+        # least-loaded ranked head to overflow instead of failing the request.
+        note_account_pick(ordered[0].auth_key or "")
 
     limit = max_attempts if max_attempts is not None else max_failover_attempts()
     # Soft-block waves: allow a modest longer chain, but keep it TTFT-friendly.
@@ -2976,11 +3346,6 @@ def try_acquire_sequence(
     # became expired while this chain was being built; the maintainer/manual
     # renewal path will restore it if possible.
     out = [c for c in ordered if not c.expired]
-    if out:
-        # Soft-mark the head so concurrent requests diversify immediately.
-        # Failover tails are marked when the caller actually switches (via
-        # note_account_pick on report_failure + next attempt, or re-acquire).
-        note_account_pick(out[0].auth_key or "")
     return out
 
 
@@ -3276,6 +3641,47 @@ def record_model_probe_outcome(
         "last_probe_fail_at": _now(),
         "last_probe_status": "error",
     }
+    hard_auth_failure = bool(
+        status_code in (401, 403) and _HARD_AUTH_PROBE_RE.search(error or "")
+    )
+    if auto_kick and hard_auth_failure and streak >= disable_at:
+        reason_s = reason[:300]
+        patch_fail.update(
+            {
+                "enabled": False,
+                "pool_status": "disabled",
+                "disabled_reason": reason_s,
+                "disabled_source": "probe_auth_block",
+                "cooldown_until": None,
+                "cooldown_sec": None,
+                "cooldown_count": 0,
+                "cooldown_reason": None,
+                "cooldown_code": None,
+                "status_stack": [],
+            }
+        )
+        patch_account_pool_meta(account_id, patch_fail)
+        try:
+            from grok2api.store.pool_redis import clear_cooldown
+
+            clear_cooldown(account_id)
+        except Exception:
+            pass
+        try:
+            import grok2api.pool.conversation_affinity as _aff
+
+            _aff.clear_affinity_for_account(account_id)
+        except Exception:
+            pass
+        result.update(
+            {
+                "action": "disabled",
+                "enabled": False,
+                "pool_status": "disabled",
+                "disabled_reason": reason_s,
+            }
+        )
+        return result
     if auto_kick and streak >= kick_at:
         # Stack a generic probe-fail status entry (still status stack, not time).
         entry = {
@@ -3289,7 +3695,7 @@ def record_model_probe_outcome(
         }
         stack = stack_status_entry(meta, entry)
         new_count = len(stack)
-        if PROBE_ONLY_COOLDOWN_RECOVERY:
+        if PROBE_ONLY_COOLDOWN_RECOVERY and not hard_auth_failure:
             until = _now() + float(PROBE_HOLD_COOLDOWN_SEC)
         else:
             until = _now() + float(kick_cd) * max(1, new_count)

@@ -25,6 +25,82 @@ def rr_next() -> int | None:
     return incr(key("rr", "index"))
 
 
+_TRANSPORT_FAILURE_WINDOW_SEC = 30
+_TRANSPORT_BREAKER_THRESHOLD = 3
+_TRANSPORT_BREAKER_TTL_SEC = 10
+
+
+def note_shared_transport_failure(error_type: str = "TransportError") -> dict[str, Any]:
+    """Record a cross-account connection failure and open a short breaker."""
+    if not redis_enabled():
+        return {}
+    try:
+        from grok2api.store.redis_client import get_client
+
+        client = get_client()
+        if client is None:
+            return {}
+        script = """
+        local failures = redis.call('incr', KEYS[1])
+        redis.call('expire', KEYS[1], ARGV[1])
+        redis.call('hset', KEYS[2], 'type', ARGV[2], 'updated_at', ARGV[3])
+        redis.call('expire', KEYS[2], ARGV[1])
+        if failures >= tonumber(ARGV[4]) then
+            redis.call('set', KEYS[3], failures, 'EX', ARGV[5])
+        end
+        return failures
+        """
+        failures = int(
+            client.eval(
+                script,
+                3,
+                key("transport", "failures"),
+                key("transport", "last"),
+                key("transport", "breaker"),
+                str(_TRANSPORT_FAILURE_WINDOW_SEC),
+                str(error_type or "TransportError")[:80],
+                str(time.time()),
+                str(_TRANSPORT_BREAKER_THRESHOLD),
+                str(_TRANSPORT_BREAKER_TTL_SEC),
+            )
+            or 0
+        )
+        return {
+            "failures": failures,
+            "breaker_open": failures >= _TRANSPORT_BREAKER_THRESHOLD,
+        }
+    except Exception:
+        return {}
+
+
+def note_shared_transport_success() -> None:
+    """Close the transport breaker after an upstream request completes."""
+    if not redis_enabled():
+        return
+    try:
+        delete(key("transport", "failures"), key("transport", "breaker"))
+    except Exception:
+        pass
+
+
+def get_shared_transport_state() -> dict[str, Any]:
+    if not redis_enabled():
+        return {"available": False, "failures": 0, "breaker_open": False}
+    try:
+        failures = int(get_str(key("transport", "failures")) or 0)
+    except (TypeError, ValueError):
+        failures = 0
+    breaker = get_str(key("transport", "breaker"))
+    last = hgetall(key("transport", "last"))
+    return {
+        "available": True,
+        "failures": max(0, failures),
+        "breaker_open": breaker is not None,
+        "last_type": str(last.get("type") or ""),
+        "updated_at": float(last.get("updated_at") or 0.0),
+    }
+
+
 # ── in-flight / soft-pick load spread ──────────────────────────────────────
 # Concurrent workers used to all pick the same least_used / RR head account
 # because last_used only updated on success. Soft-mark at pick time so the
@@ -32,6 +108,8 @@ def rr_next() -> int | None:
 
 _INFLIGHT_TTL_SEC = 90  # auto-expire if process dies mid-request
 _SOFT_USED_TTL_SEC = 45  # soft last_used hint for least_used scoring
+_RUNTIME_QUALITY_TTL_SEC = 3600
+_RUNTIME_EWMA_ALPHA = 0.2
 
 
 def inflight_key(account_id: str) -> str:
@@ -46,36 +124,96 @@ def mark_inflight(account_id: str, *, ttl_sec: int = _INFLIGHT_TTL_SEC) -> int:
     """Increment in-flight count for an account. Returns new count (0 if Redis off)."""
     if not redis_enabled() or not account_id:
         return 0
-    k = inflight_key(account_id)
-    n = incr(k) or 0
     try:
         from grok2api.store.redis_client import get_client
 
         c = get_client()
-        if c is not None:
-            c.expire(k, max(5, int(ttl_sec)))
+        if c is None:
+            return 0
+        script = """
+        local next_value = redis.call('incr', KEYS[1])
+        redis.call('expire', KEYS[1], ARGV[1])
+        return next_value
+        """
+        value = c.eval(
+            script,
+            1,
+            inflight_key(account_id),
+            str(max(5, int(ttl_sec))),
+        )
+        return max(0, int(value or 0))
     except Exception:
-        pass
-    return int(n)
+        return 0
+
+
+def try_reserve_inflight(
+    account_id: str,
+    *,
+    max_inflight: int,
+    ttl_sec: int = _INFLIGHT_TTL_SEC,
+) -> bool | None:
+    """Atomically reserve one account slot.
+
+    Returns ``True`` when reserved, ``False`` when the account is already at
+    the soft concurrency cap, and ``None`` when Redis is unavailable. The
+    count key expires so a crashed worker cannot leak a slot permanently.
+    """
+    if not redis_enabled() or not account_id:
+        return None
+    try:
+        from grok2api.store.redis_client import get_client
+
+        c = get_client()
+        if c is None:
+            return None
+        script = """
+        local current = tonumber(redis.call('get', KEYS[1]) or '0')
+        local limit = tonumber(ARGV[1])
+        if current >= limit then
+            return 0
+        end
+        local next_value = redis.call('incr', KEYS[1])
+        redis.call('expire', KEYS[1], ARGV[2])
+        return next_value
+        """
+        value = c.eval(
+            script,
+            1,
+            inflight_key(account_id),
+            str(max(1, int(max_inflight))),
+            str(max(5, int(ttl_sec))),
+        )
+        return bool(int(value or 0))
+    except Exception:
+        return None
 
 
 def release_inflight(account_id: str) -> None:
     """Decrement in-flight count (floor at 0)."""
     if not redis_enabled() or not account_id:
         return
-    k = inflight_key(account_id)
     try:
         from grok2api.store.redis_client import get_client
 
         c = get_client()
         if c is None:
             return
-        n = c.decr(k)
-        if n is not None and int(n) <= 0:
-            c.delete(k)
-        else:
-            # refresh TTL so long streams keep the key alive
-            c.expire(k, _INFLIGHT_TTL_SEC)
+        script = """
+        local current = tonumber(redis.call('get', KEYS[1]) or '0')
+        if current <= 1 then
+            redis.call('del', KEYS[1])
+            return 0
+        end
+        local next_value = redis.call('decr', KEYS[1])
+        redis.call('expire', KEYS[1], ARGV[1])
+        return next_value
+        """
+        c.eval(
+            script,
+            1,
+            inflight_key(account_id),
+            str(_INFLIGHT_TTL_SEC),
+        )
     except Exception:
         pass
 
@@ -165,6 +303,220 @@ def note_pick(account_id: str) -> None:
         mark_soft_used(account_id)
     except Exception:
         pass
+
+
+def _runtime_key(field: str) -> str:
+    return key("runtime", field)
+
+
+def report_runtime_result(
+    account_id: str,
+    *,
+    success: bool,
+    ttft_ms: float | int | None = None,
+    alpha: float = _RUNTIME_EWMA_ALPHA,
+) -> None:
+    """Atomically update recent error-rate and TTFT EWMAs for scheduling."""
+    if not redis_enabled() or not account_id:
+        return
+    try:
+        from grok2api.store.redis_client import get_client
+
+        c = get_client()
+        if c is None:
+            return
+        alpha = min(1.0, max(0.01, float(alpha)))
+        ttft = -1.0
+        if ttft_ms is not None:
+            try:
+                ttft = max(0.0, float(ttft_ms))
+            except (TypeError, ValueError):
+                ttft = -1.0
+        script = """
+        local account = ARGV[1]
+        local alpha = tonumber(ARGV[2])
+        local error_sample = tonumber(ARGV[3])
+        local ttft_sample = tonumber(ARGV[4])
+        local now = ARGV[5]
+
+        local previous_error = tonumber(redis.call('hget', KEYS[1], account))
+        local next_error = error_sample
+        if previous_error then
+            next_error = alpha * error_sample + (1 - alpha) * previous_error
+        end
+        redis.call('hset', KEYS[1], account, next_error)
+
+        if ttft_sample >= 0 then
+            local previous_ttft = tonumber(redis.call('hget', KEYS[2], account))
+            local next_ttft = ttft_sample
+            if previous_ttft then
+                next_ttft = alpha * ttft_sample + (1 - alpha) * previous_ttft
+            end
+            redis.call('hset', KEYS[2], account, next_ttft)
+        end
+
+        redis.call('hincrby', KEYS[3], account, 1)
+        redis.call('hset', KEYS[4], account, now)
+        return 1
+        """
+        c.eval(
+            script,
+            4,
+            _runtime_key("error_ewma"),
+            _runtime_key("ttft_ewma"),
+            _runtime_key("samples"),
+            _runtime_key("updated_at"),
+            account_id,
+            str(alpha),
+            "0" if success else "1",
+            str(ttft),
+            str(time.time()),
+        )
+    except Exception:
+        pass
+
+
+def get_runtime_quality_many(
+    account_ids: list[str],
+    *,
+    max_age_sec: int = _RUNTIME_QUALITY_TTL_SEC,
+) -> dict[str, dict[str, float | int]]:
+    """Batch-read recent scheduler quality in one Redis pipeline."""
+    out: dict[str, dict[str, float | int]] = {}
+    if not redis_enabled() or not account_ids:
+        return out
+    try:
+        from grok2api.store.redis_client import get_client
+
+        c = get_client()
+        if c is None:
+            return out
+        aids = list(dict.fromkeys(a for a in account_ids if a))
+        if not aids:
+            return out
+        pipe = c.pipeline(transaction=False)
+        pipe.hmget(_runtime_key("error_ewma"), aids)
+        pipe.hmget(_runtime_key("ttft_ewma"), aids)
+        pipe.hmget(_runtime_key("samples"), aids)
+        pipe.hmget(_runtime_key("updated_at"), aids)
+        errors, ttfts, samples, updated = pipe.execute()
+        cutoff = time.time() - max(30, int(max_age_sec))
+        for aid, error, ttft, sample_count, updated_at in zip(
+            aids, errors, ttfts, samples, updated
+        ):
+            try:
+                updated_value = float(updated_at)
+            except (TypeError, ValueError):
+                continue
+            if updated_value < cutoff:
+                continue
+            item: dict[str, float | int] = {"updated_at": updated_value}
+            try:
+                item["error_ewma"] = min(1.0, max(0.0, float(error)))
+            except (TypeError, ValueError):
+                item["error_ewma"] = 0.0
+            try:
+                if ttft is not None:
+                    item["ttft_ewma"] = max(0.0, float(ttft))
+            except (TypeError, ValueError):
+                pass
+            try:
+                item["samples"] = max(0, int(sample_count or 0))
+            except (TypeError, ValueError):
+                item["samples"] = 0
+            out[aid] = item
+    except Exception:
+        pass
+    return out
+
+
+def get_scheduler_hints_many(
+    account_ids: list[str],
+    *,
+    quality_max_age_sec: int = _RUNTIME_QUALITY_TTL_SEC,
+) -> tuple[
+    dict[str, int],
+    dict[str, float],
+    dict[str, dict[str, float | int]],
+    dict[str, float],
+] | None:
+    """Read all scheduler hot fields in one Redis round trip."""
+    if not redis_enabled():
+        return None
+    inflight: dict[str, int] = {}
+    soft_used: dict[str, float] = {}
+    quality: dict[str, dict[str, float | int]] = {}
+    cooldown: dict[str, float] = {}
+    if not account_ids:
+        return inflight, soft_used, quality, cooldown
+    try:
+        from grok2api.store.redis_client import get_client
+
+        c = get_client()
+        if c is None:
+            return None
+        aids = list(dict.fromkeys(a for a in account_ids if a))
+        if not aids:
+            return inflight, soft_used, quality, cooldown
+        pipe = c.pipeline(transaction=False)
+        pipe.mget([inflight_key(aid) for aid in aids])
+        pipe.mget([soft_used_key(aid) for aid in aids])
+        pipe.mget([key("cooldown", aid) for aid in aids])
+        pipe.hmget(_runtime_key("error_ewma"), aids)
+        pipe.hmget(_runtime_key("ttft_ewma"), aids)
+        pipe.hmget(_runtime_key("samples"), aids)
+        pipe.hmget(_runtime_key("updated_at"), aids)
+        (
+            inflight_values,
+            soft_values,
+            cooldown_values,
+            errors,
+            ttfts,
+            samples,
+            updated,
+        ) = pipe.execute()
+        quality_cutoff = time.time() - max(30, int(quality_max_age_sec))
+        for index, aid in enumerate(aids):
+            try:
+                inflight[aid] = max(0, int(inflight_values[index] or 0))
+            except (IndexError, TypeError, ValueError):
+                inflight[aid] = 0
+            try:
+                if soft_values[index] is not None:
+                    soft_used[aid] = float(soft_values[index])
+            except (IndexError, TypeError, ValueError):
+                pass
+            try:
+                if cooldown_values[index] is not None:
+                    cooldown[aid] = float(cooldown_values[index])
+            except (IndexError, TypeError, ValueError):
+                pass
+            try:
+                updated_value = float(updated[index])
+            except (IndexError, TypeError, ValueError):
+                continue
+            if updated_value < quality_cutoff:
+                continue
+            item: dict[str, float | int] = {"updated_at": updated_value}
+            try:
+                item["error_ewma"] = min(
+                    1.0, max(0.0, float(errors[index] or 0.0))
+                )
+            except (IndexError, TypeError, ValueError):
+                item["error_ewma"] = 0.0
+            try:
+                if ttfts[index] is not None:
+                    item["ttft_ewma"] = max(0.0, float(ttfts[index]))
+            except (IndexError, TypeError, ValueError):
+                pass
+            try:
+                item["samples"] = max(0, int(samples[index] or 0))
+            except (IndexError, TypeError, ValueError):
+                item["samples"] = 0
+            quality[aid] = item
+    except Exception:
+        return None
+    return inflight, soft_used, quality, cooldown
 
 
 def set_cooldown(account_id: str, until_ts: float) -> None:

@@ -934,11 +934,30 @@ def _background_probe_priority(
     )
     # Cooldown whose until marker already elapsed, or count-stack cooling with
     # no fresh success — verify recovery first so free-usage accounts return.
-    cooldown_due = cooling and (until <= 0 or now >= until or count > 0 or stacked)
+    cooldown_code = str(m.get("cooldown_code") or "").strip().lower()
+    cooldown_reason = str(m.get("cooldown_reason") or "").lower()
+    recoverable_usage = (
+        cooldown_code in ("free_usage", "free-usage", "rate_limit", "temp_usage")
+        or "额度" in cooldown_reason
+        or "free usage" in cooldown_reason
+        or "rate limit" in cooldown_reason
+    )
+    # Far-future generic probe failures are not recovery-due every cycle.
+    # Temporary usage cooldowns remain periodically probeable so quota recovery
+    # can re-admit them without operator action.
+    cooldown_due = cooling and (
+        until <= 0
+        or now >= until
+        or (recoverable_usage and (last_at <= 0 or now - last_at >= MODEL_HEALTH_INTERVAL))
+    )
     if cooldown_due:
         # Oldest due first (until=0 → treat as very due).
         due_rank = until if until > 0 else 0.0
         return (0, due_rank, last_at or 0.0, aid)
+    if cooling:
+        # Still within a non-recoverable cooldown marker. Keep it out of the
+        # recovery re-admit band; it may be checked once in a normal full sweep.
+        return (8, until or 0.0, last_at or 0.0, aid)
 
     if last_at <= 0:
         return (1, 0.0, 0.0, aid)

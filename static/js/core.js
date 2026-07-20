@@ -98,9 +98,15 @@ window.G2A = window.G2A || {};
   function on(id, ev, fn) {
     const el = $(id);
     if (!el) return false;
+    const type = String(ev || "").replace(/^on/, "") || "click";
     try {
-      // Prefer property handlers for easy rebind after soft-nav content swaps.
-      el[ev] = fn;
+      const key = "_g2a_on_" + type;
+      if (el[key]) {
+        try { el.removeEventListener(type, el[key]); } catch (_) {}
+      }
+      el[key] = function (e) { return fn.call(this, e); };
+      el.addEventListener(type, el[key]);
+      try { el["on" + type] = el[key]; } catch (_) {}
       return true;
     } catch (_) {
       return false;
@@ -197,7 +203,9 @@ function renderStoreConn(hostId) {
 const PAGE_META = {
   overview: { title: "概览", sub: "服务状态、账号池与 Token 健康度一览" },
   keys: { title: "API Keys", sub: "创建、复制、停用客户端访问密钥" },
-  accounts: { title: "账号 / 轮询", sub: "Grok 账号、设备码登录、额度与导入导出" },
+  accounts: { title: "账号池", sub: "Grok 账号、设备码登录、额度与批量运维" },
+  register: { title: "协议注册", sub: "临时邮箱 + 过盾自动建号并导入账号池" },
+  import: { title: "导入导出", sub: "SSO Cookie、JSON 凭证导入与导出" },
   usage: { title: "用量", sub: "Token 消耗与请求使用情况（今日 / 近 N 天 / 累计）" },
   logs: { title: "任务日志", sub: "查询后台任务结果（协议注册、SSO 导入、测活、Token 续期等）" },
   models: { title: "模型", sub: "上游模型目录（入库）与探测结果" },
@@ -222,7 +230,18 @@ function showMain() {
   startAutoUiRefresh();
 }
 
-const PAGE_HREF = { overview: "/admin", keys: "/admin/keys", accounts: "/admin/accounts", usage: "/admin/usage", logs: "/admin/logs", models: "/admin/models", settings: "/admin/settings", guide: "/admin/guide" };
+const PAGE_HREF = {
+  overview: "/admin",
+  keys: "/admin/keys",
+  accounts: "/admin/accounts",
+  register: "/admin/register",
+  import: "/admin/import",
+  usage: "/admin/usage",
+  logs: "/admin/logs",
+  models: "/admin/models",
+  settings: "/admin/settings",
+  guide: "/admin/guide",
+};
 let _softNavToken = 0;
 let _softNavBusy = false;
 let _softNavBusySince = 0;
@@ -231,6 +250,8 @@ function pageFromPath(pathname) {
   const p = (pathname || location.pathname || "").replace(/\/$/, "") || "/admin";
   if (p.endsWith("/keys")) return "keys";
   if (p.endsWith("/accounts")) return "accounts";
+  if (p.endsWith("/register")) return "register";
+  if (p.endsWith("/import")) return "import";
   if (p.endsWith("/usage")) return "usage";
   if (p.endsWith("/logs")) return "logs";
   if (p.endsWith("/models")) return "models";
@@ -289,9 +310,9 @@ async function softNavigate(name, opts) {
   // Theme-aware paint lock (avoid forcing pure black in light mode).
   try {
     const theme = document.documentElement.getAttribute("data-theme") || "dark";
-    document.documentElement.style.background = theme === "light" ? "#f5f7fb" : "#0a0a0f";
+    document.documentElement.style.background = theme === "light" ? "#f4f6f9" : "#0b0f14";
   } catch (_) {
-    document.documentElement.style.background = "#0a0a0f";
+    document.documentElement.style.background = "#0b0f14";
   }
   // Hard timeout: never leave the UI dimmed/black if fetch hangs.
   const busyTimer = setTimeout(() => {
@@ -352,7 +373,7 @@ async function softNavigate(name, opts) {
     if (page === "settings") {
       try { await loadSystemSettings(); } catch (e) { console.warn("loadSystemSettings", e); }
     }
-    if (page === "accounts") {
+    if (page === "accounts" || page === "register") {
       try { await loadRegConfig(false); } catch (e) { console.warn("loadRegConfig", e); }
       try {
         await restoreActiveRegistration({ force: !hasTrackedRegTask(), toastIfEmpty: false });
@@ -374,6 +395,10 @@ async function softNavigate(name, opts) {
       }
       if (page === "guide" && typeof renderGuide === "function") renderGuide();
       if (page === "overview" && typeof renderStats === "function") renderStats();
+      if (page === "register") {
+        try { syncRegCaptchaProviderUI(); } catch (_) {}
+        try { syncRegMailProviderUI(); } catch (_) {}
+      }
     } catch (e) {
       console.warn("soft nav render", e);
     }
@@ -446,7 +471,7 @@ function rebindPageControls() {
   // Full page refresh loses in-memory ids — restore from backend when missing.
   try {
     const page = document.body.dataset.page || pageFromPath(location.pathname) || "";
-    if (page === "accounts") {
+    if (page === "accounts" || page === "register") {
       // Soft-nav keeps JS heap, but hard-refresh recovery may land here first.
       if (!hasTrackedRegTask()) applyRegTrack(loadRegTrack());
       if (hasTrackedRegTask()) {
@@ -905,9 +930,12 @@ function switchTab(name) {
 function buildMobileNav() {
   const host = $("mobile-nav");
   if (!host) return;
-  const map = { overview: "/admin", keys: "/admin/keys", accounts: "/admin/accounts", models: "/admin/models", settings: "/admin/settings", guide: "/admin/guide" };
+  const map = PAGE_HREF;
   const active = document.body.dataset.page || "overview";
-  host.innerHTML = Object.keys(PAGE_META).map(k => `<a class="${k===active?"active is-active":""}" href="${map[k]}">${PAGE_META[k].title}</a>`).join("");
+  host.innerHTML = Object.keys(PAGE_META).map(k => {
+    const href = map[k] || "/admin";
+    return `<a class="${k===active?"active is-active":""}" href="${href}" data-page="${k}">${PAGE_META[k].title}</a>`;
+  }).join("");
 }
 
 
@@ -952,6 +980,15 @@ async function bootstrap() {
     } catch (e) {
       console.warn("status failed", e);
       toast("无法连接服务: " + (e.message || e), false);
+    }
+
+    // Registration settings are protected. Load them only after the session
+    // gate has succeeded; an unauthenticated /admin shell should not emit a
+    // noisy 401 while it is redirecting to the login page.
+    if (page === "accounts" || page === "register") {
+      try { await loadRegConfig(false); } catch (_) {}
+      try { syncRegCaptchaProviderUI(); } catch (_) {}
+      try { syncRegMailProviderUI(); } catch (_) {}
     }
 
     try {
@@ -1162,19 +1199,47 @@ function renderStats() {
     ? "—"
     : (Number(rem) < 0 ? ("已过期") : fmtRemaining(Date.now() / 1000 + Number(rem)));
   const lastRef = (lastTm.refresh && lastTm.refresh.refreshed != null) ? lastTm.refresh.refreshed : null;
-  $("stats-grid").innerHTML = `
-    <div class="stat"><div class="label">API Base</div><div class="value mono">${esc(d.api_base || s.api_base || "")}</div></div>
-    <div class="stat"><div class="label">CLI 版本</div><div class="value mono">${esc(d.cli_version || s.cli_version || "")}</div>
-      <div class="sub">上游 ${esc(d.upstream || s.upstream || "")}</div></div>
-    <div class="stat"><div class="label">账号池</div><div class="value">${pool.total ?? acc.account_count ?? 0} 总量 · ${pool.live ?? pool.enabled ?? acc.active_count ?? 0} 可轮询</div>
-      <div class="sub">模式 ${esc(d.account_mode || s.account_mode || "—")} · 冷却 ${pool.in_cooldown ?? 0} · 过期 ${pool.expired ?? 0} · 模型封禁 ${pool.model_blocked ?? 0} · 额度禁用 ${pool.quota_disabled ?? 0} · 禁用 ${pool.disabled ?? 0}</div></div>
-    <div class="stat"><div class="label">API Keys</div><div class="value">${keys.enabled ?? 0} 启用 / ${keys.total ?? 0}</div>
-      <div class="sub">请求累计 ${keys.total_requests ?? 0} · 鉴权 ${keys.auth_required ? "开启" : "关闭"}</div></div>
-    <div class="stat"><div class="label">今日用量</div><div class="value mono">${fmtNum((d.usage || s.usage || {}).today_tokens || 0)} token</div>
-      <div class="sub">请求 ${(d.usage || s.usage || {}).today_requests ?? 0} · 累计 ${(d.usage || s.usage || {}).total_tokens ?? 0} token</div></div>
-    <div class="stat"><div class="label">Token 自动续期</div><div class="value">${(tm.running || tm.cluster_running || tm.leader_running) ? "运行中" : (tm.enabled === false ? "已关闭" : (tm.enabled ? "已启用" : "未运行"))}</div>
-      <div class="sub">最短剩余 ${esc(remLabel)} · 下次 ${nextWait ?? "—"}s${lastRef != null ? ` · 上次刷新 ${lastRef}` : ""}${lastTm.at ? ` · ${fmtTime(lastTm.at)}` : ""}</div></div>
+  const liveN = pool.live ?? pool.enabled ?? acc.active_count ?? 0;
+  const totalN = pool.total ?? acc.account_count ?? 0;
+  const poolTone = (Number(liveN) <= 0) ? "bad" : ((pool.in_cooldown || 0) > 0 ? "warn" : "ok");
+  const tmRunning = !!(tm.running || tm.cluster_running || tm.leader_running);
+  const tmLabel = tmRunning ? "运行中" : (tm.enabled === false ? "已关闭" : (tm.enabled ? "已启用" : "未运行"));
+  const tmTone = tmRunning ? "ok" : (tm.enabled === false ? "warn" : "ok");
+  const grid = $("stats-grid");
+  if (!grid) return;
+  grid.innerHTML = `
+    <div class="stat">
+      <div class="label-row"><div class="label">API Base</div><span class="spark"></span></div>
+      <div class="value mono">${esc(d.api_base || s.api_base || "—")}</div>
+      <div class="sub">管理台 ${esc(currentAdminUrl())}</div>
+    </div>
+    <div class="stat">
+      <div class="label-row"><div class="label">CLI / 上游</div><span class="spark"></span></div>
+      <div class="value mono">${esc(d.cli_version || s.cli_version || "—")}</div>
+      <div class="sub">上游 ${esc(d.upstream || s.upstream || "—")}</div>
+    </div>
+    <div class="stat">
+      <div class="label-row"><div class="label">账号池</div><span class="spark ${poolTone}"></span></div>
+      <div class="value">${liveN} <span class="g2a-muted" style="font-size:13px;font-weight:500">/ ${totalN} 可轮询</span></div>
+      <div class="sub">模式 ${esc(d.account_mode || s.account_mode || "—")} · 冷却 ${pool.in_cooldown ?? 0} · 过期 ${pool.expired ?? 0} · 额度禁用 ${pool.quota_disabled ?? 0}</div>
+    </div>
+    <div class="stat">
+      <div class="label-row"><div class="label">API Keys</div><span class="spark ${keys.auth_required ? "ok" : "warn"}"></span></div>
+      <div class="value">${keys.enabled ?? 0} <span class="g2a-muted" style="font-size:13px;font-weight:500">/ ${keys.total ?? 0} 启用</span></div>
+      <div class="sub">请求累计 ${fmtNum(keys.total_requests ?? 0)} · 鉴权 ${keys.auth_required ? "开启" : "关闭"}</div>
+    </div>
+    <div class="stat">
+      <div class="label-row"><div class="label">今日用量</div><span class="spark"></span></div>
+      <div class="value mono">${fmtNum((d.usage || s.usage || {}).today_tokens || 0)} token</div>
+      <div class="sub">请求 ${(d.usage || s.usage || {}).today_requests ?? 0} · 累计 ${fmtNum((d.usage || s.usage || {}).total_tokens ?? 0)} token</div>
+    </div>
+    <div class="stat">
+      <div class="label-row"><div class="label">Token 自动续期</div><span class="spark ${tmTone}"></span></div>
+      <div class="value">${tmLabel}</div>
+      <div class="sub">最短剩余 ${esc(remLabel)} · 下次 ${nextWait ?? "—"}s${lastRef != null ? ` · 上次刷新 ${lastRef}` : ""}${lastTm.at ? ` · ${fmtTime(lastTm.at)}` : ""}</div>
+    </div>
   `;
+  try { updateAccountsPoolStrip(pool, d.account_mode || s.account_mode || ""); } catch (_) {}
 }
 
 function renderMaintainer() {
@@ -1303,9 +1368,9 @@ function updateAccountSelectionInfo(filteredCount, pageCount) {
   const selected = selectedAccountIds.size;
   const q = (accountsSearchQuery || "").trim();
   const total = accountsTotal || accountsList.length;
-  el.textContent = q
-    ? `已选 ${selected} 个 · 匹配 ${total} · 本页 ${pageCount}`
-    : `已选 ${selected} 个 · 全部 ${total} · 本页 ${pageCount}`;
+  el.textContent = selected
+    ? (q ? `已选 ${selected} · 匹配 ${total} · 本页 ${pageCount}` : `已选 ${selected} · 全部 ${total} · 本页 ${pageCount}`)
+    : (q ? `未选择 · 匹配 ${total} · 本页 ${pageCount}` : `未选择 · 全部 ${total} · 本页 ${pageCount}`);
   const pageCheck = $("acc-check-page");
   if (pageCheck) {
     const pageIds = Array.from(document.querySelectorAll(".acc-check-one")).map(x => x.dataset.id);
@@ -1313,6 +1378,72 @@ function updateAccountSelectionInfo(filteredCount, pageCount) {
     pageCheck.checked = pageIds.length > 0 && selectedOnPage === pageIds.length;
     pageCheck.indeterminate = selectedOnPage > 0 && selectedOnPage < pageIds.length;
   }
+}
+
+
+function updateAccountsPoolStrip(pool, mode) {
+  const p = pool || {};
+  const set = (id, val) => { const el = $(id); if (el) el.textContent = (val == null || val === "") ? "—" : String(val); };
+  set("pool-m-total", p.total != null ? p.total : (accountsTotal || "—"));
+  set("pool-m-live", p.live != null ? p.live : (p.enabled != null ? p.enabled : "—"));
+  set("pool-m-cd", p.in_cooldown != null ? p.in_cooldown : 0);
+  set("pool-m-exp", p.expired != null ? p.expired : 0);
+  set("pool-m-quota", p.quota_disabled != null ? p.quota_disabled : 0);
+  set("pool-m-block", p.model_blocked != null ? p.model_blocked : 0);
+  set("pool-m-off", p.disabled != null ? p.disabled : 0);
+  set("pool-m-mode", mode || "—");
+}
+
+function accountPoolMeta(a) {
+  const p = (a && a._pool) || { id: a && a.id };
+  const enabled = p.enabled !== false;
+  const stackLen = Array.isArray(p.status_stack) ? p.status_stack.length : 0;
+  const cdCount = Number(p.cooldown_count || stackLen || 0) || 0;
+  const cooling = !!(p.in_cooldown || cdCount > 0 || stackLen > 0 || p.pool_status === "cooldown");
+  const quotaOff = !!p.disabled_for_quota;
+  const expired = !!(
+    p.pool_status === "expired"
+    || (a && a.expired)
+    || p.token_expired_at
+    || ["failed","expired","sso_failed","no_sso_removed","no_sso_deleted","sso_attempt"].includes(String(p.last_renew_status || ""))
+  );
+  const renewFails = Number(p.renew_fail_count || 0) || 0;
+  const streak = Number(p.consecutive_fails || 0) || 0;
+  let tone = "ok";
+  let label = "轮询中";
+  let tip = "正常参与轮询";
+  if (quotaOff) { tone = "bad"; label = "额度禁用"; tip = p.disabled_reason || "额度耗尽，已移出轮询"; }
+  else if (expired) {
+    tone = "bad"; label = "过期";
+    tip = ["已过期，已移出轮询", renewFails ? ("续期失败×" + renewFails) : "", p.last_renew_error || p.token_expired_reason || p.last_error || ""].filter(Boolean).join(" · ");
+  } else if (!enabled) { tone = "bad"; label = "已禁用"; tip = "手动禁用"; }
+  else if (cooling) {
+    tone = "warn"; label = cdCount > 1 ? ("冷却×" + cdCount) : "冷却中";
+    tip = ["冷却中", cdCount > 1 ? ("叠加×" + cdCount) : "", p.cooldown_code ? ("code=" + p.cooldown_code) : "", "单次测活成功即恢复"].filter(Boolean).join(" · ");
+  } else if (streak >= 2) { tone = "warn"; label = "连败" + streak; tip = "连续失败 " + streak + " 次"; }
+  return { p: p, enabled: enabled, cooling: cooling, quotaOff: quotaOff, expired: expired, tone: tone, label: label, tip: tip, streak: streak };
+}
+
+function accountStatusCell(a, meta) {
+  const tokenPill = a.expired
+    ? '<span class="g2a-tag bad">Token 过期</span>'
+    : '<span class="g2a-tag ok">Token 有效</span>';
+  const poolPill = '<span class="g2a-tag ' + meta.tone + '" title="' + esc(meta.tip) + '">' + esc(meta.label) + '</span>';
+  return '<div class="g2a-status-stack">' + poolPill + tokenPill + '</div>';
+}
+
+function accountOpsCell(a, meta) {
+  const enabled = meta.enabled;
+  const renewDisabled = a.has_refresh_token ? "" : ' disabled title="无 refresh_token，无法续期"';
+  return (
+    '<div class="g2a-acc-ops">' +
+      '<button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="renew-one" data-id="' + esc(a.id) + '"' + renewDisabled + '>续期</button>' +
+      '<button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="probe-one" data-id="' + esc(a.id) + '">测活</button>' +
+      '<button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="quota-one" data-id="' + esc(a.id) + '">额度</button>' +
+      '<button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="toggle-acc" data-id="' + esc(a.id) + '" data-on="' + (enabled ? 0 : 1) + '">' + (enabled ? "禁用" : "启用") + '</button>' +
+      '<button class="g2a-btn g2a-btn-danger g2a-btn-sm" data-act="rm-acc" data-id="' + esc(a.id) + '">移除</button>' +
+    '</div>'
+  );
 }
 
 function renderAccountsPage() {
@@ -1328,87 +1459,36 @@ function renderAccountsPage() {
   const tbody = $("accounts-tbody");
   if (!tbody) return;
   if (accountsLoading && !pageItems.length) {
-    tbody.innerHTML = `<tr><td colspan="9" class="g2a-muted">加载账号中…</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="g2a-muted">加载账号中…</td></tr>`;
   } else {
     tbody.innerHTML = pageItems.map((a) => {
-      const p = a._pool || { id: a.id };
-      const enabled = p.enabled !== false;
-      const stackLen = Array.isArray(p.status_stack) ? p.status_stack.length : 0;
-      const cdCount = Number(p.cooldown_count || stackLen || 0) || 0;
-      const cooling = !!(p.in_cooldown || cdCount > 0 || stackLen > 0 || p.pool_status === "cooldown");
-      const quotaOff = p.disabled_for_quota;
-      const expired = !!(
-        p.pool_status === "expired"
-        || a.expired
-        || p.token_expired_at
-        || ["failed","expired","sso_failed","no_sso_removed","no_sso_deleted","sso_attempt"].includes(String(p.last_renew_status || ""))
-      );
-      const renewFails = Number(p.renew_fail_count || 0) || 0;
-      const streak = Number(p.consecutive_fails || 0) || 0;
-      const cdCode = p.cooldown_code || "";
-      const cdModel = p.cooldown_model || "";
-      const cdTok = (p.cooldown_tokens_actual != null && p.cooldown_tokens_limit != null)
-        ? `${p.cooldown_tokens_actual}/${p.cooldown_tokens_limit}` : "";
-      let poolLabel;
-      if (quotaOff) poolLabel = '<span class="g2a-tag bad">额度禁用</span>';
-      else if (expired) {
-        const tip = [
-          "已过期，已移出轮询",
-          renewFails ? `续期失败×${renewFails}` : "",
-          p.last_renew_error || p.token_expired_reason || p.last_error || "",
-          p.last_renew_status === "no_sso_removed" || p.last_renew_status === "no_sso_deleted" ? "无 SSO，续不上 AT 已删除" : "",
-          p.last_renew_status === "sso_failed" ? "SSO 重登失败" : "",
-        ].filter(Boolean).join(" · ");
-        poolLabel = `<span class="g2a-tag bad" title="${esc(tip)}">过期</span>`;
-      }
-      else if (!enabled) poolLabel = '<span class="g2a-tag bad">已禁用</span>';
-      else if (cooling) {
-        const n = cdCount > 0 ? cdCount : 1;
-        const tip = [
-          "冷却中",
-          n > 1 ? `叠加×${n}` : "",
-          cdCode ? `code=${cdCode}` : "",
-          cdModel ? `model=${cdModel}` : "",
-          cdTok ? `tokens ${cdTok}` : "",
-          "单次测活成功即恢复正常",
-        ].filter(Boolean).join(" · ");
-        poolLabel = `<span class="g2a-tag warn" title="${esc(tip)}">冷却中</span>`;
-      }
-      else if (streak >= 2) poolLabel = `<span class="g2a-tag warn">轮询中 · 连败${streak}</span>`;
-      else poolLabel = '<span class="g2a-tag ok">轮询中</span>';
-      const usage = `${p.success_count || 0}√ / ${p.fail_count || 0}× · 共 ${p.request_count || 0}`;
+      const meta = accountPoolMeta(a);
+      const p = meta.p;
+      const usage = (p.success_count || 0) + "√ / " + (p.fail_count || 0) + "× · 共 " + (p.request_count || 0);
       const refreshPill = a.has_refresh_token
-        ? '<span class="g2a-tag ok" title="可自动 refresh">可自动续期</span>'
+        ? '<span class="g2a-tag ok" title="可自动 refresh">可续期</span>'
         : '<span class="g2a-tag warn">无 refresh</span>';
       const ssoPill = a.has_sso
-        ? '<span class="g2a-tag ok" title="账号库已保存 SSO cookie">有SSO</span>'
+        ? '<span class="g2a-tag ok" title="账号库已保存 SSO cookie">SSO</span>'
         : '<span class="g2a-tag" title="未保存 SSO cookie">无SSO</span>';
       const liveQ = quotaCache[a.id];
       const probeCell = fmtProbeCell(p.last_probe, p.last_error, p.blocked_model_ids);
       const checked = selectedAccountIds.has(a.id) ? "checked" : "";
       const expiryCell = fmtExpiry(a.expires_at);
-      return `
-    <tr data-acc-id="${esc(a.id)}">
-      <td><input type="checkbox" class="acc-check-one" data-id="${esc(a.id)}" ${checked} /></td>
-      <td>${esc(a.email || "—")}<div class="muted mono" style="font-size:0.72rem">${esc(a.id)}</div></td>
-      <td>${a.expired ? '<span class="g2a-tag bad">已过期</span>' : '<span class="g2a-tag ok">有效</span>'}</td>
-      <td>${poolLabel}</td>
-      <td class="g2a-muted" style="font-size:0.8rem">${usage}</td>
-      <td style="font-size:0.82rem;min-width:140px">${fmtQuotaCell({ ...p, id: a.id }, liveQ)}</td>
-      <td style="font-size:0.78rem;min-width:160px">${probeCell}</td>
-      <td style="font-size:0.8rem;min-width:150px">
-        ${expiryCell}
-        <div style="margin-top:6px">${refreshPill} ${ssoPill}</div>
-      </td>
-      <td class="g2a-actions">
-        <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="renew-one" data-id="${esc(a.id)}" ${a.has_refresh_token ? "" : "disabled title=\"无 refresh_token，无法续期\""}>续期</button>
-        <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="probe-one" data-id="${esc(a.id)}">模型测试</button>
-        <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="quota-one" data-id="${esc(a.id)}">额度</button>
-        <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="toggle-acc" data-id="${esc(a.id)}" data-on="${enabled ? 0 : 1}">${enabled ? "禁用" : "启用"}</button>
-        <button class="g2a-btn g2a-btn-danger g2a-btn-sm" data-act="rm-acc" data-id="${esc(a.id)}">移除</button>
-      </td>
-    </tr>`;
-    }).join("") || `<tr><td colspan="9" class="g2a-muted">${(accountsTotal || 0) ? "无匹配账号" : "无账号"}</td></tr>`;
+      return (
+        '<tr data-acc-id="' + esc(a.id) + '">' +
+          '<td class="col-check"><input type="checkbox" class="acc-check-one" data-id="' + esc(a.id) + '" ' + checked + ' /></td>' +
+          '<td class="col-email"><div class="g2a-acc-email">' + esc(a.email || "—") + '</div><div class="g2a-acc-id">' + esc(a.id) + '</div></td>' +
+          '<td class="col-status">' + accountStatusCell(a, meta) + '</td>' +
+          '<td class="col-usage g2a-muted" style="font-size:0.8rem">' + usage + '</td>' +
+          '<td class="col-quota" style="font-size:0.82rem;min-width:140px">' + fmtQuotaCell(Object.assign({}, p, { id: a.id }), liveQ) + '</td>' +
+          '<td class="col-probe" style="font-size:0.78rem;min-width:150px">' + probeCell + '</td>' +
+          '<td class="col-expiry" style="font-size:0.8rem;min-width:150px">' + expiryCell +
+            '<div class="g2a-status-stack" style="margin-top:6px">' + refreshPill + ssoPill + '</div></td>' +
+          '<td class="col-ops">' + accountOpsCell(a, meta) + '</td>' +
+        '</tr>'
+      );
+    }).join("") || ('<tr><td colspan="8" class="g2a-muted">' + ((accountsTotal || 0) ? "无匹配账号" : "无账号") + '</td></tr>');
   }
   if ($("acc-page-info")) {
     const src = (window.__g2aAccountsStore && window.__g2aAccountsStore.source) || "";
@@ -1441,6 +1521,10 @@ async function hydrateQuotaCacheFromDB() {
     _quotaCacheHydrated = true;
     if (changed) {
       try { renderAccountsPage(); } catch (_) {}
+    try {
+      const pool = (dashCache && dashCache.pool) || (statusCache && statusCache.pool) || {};
+      updateAccountsPoolStrip(Object.assign({}, pool, { total: accountsTotal || pool.total }), (dashCache && dashCache.account_mode) || (statusCache && statusCache.account_mode) || "");
+    } catch (_) {}
     }
   } catch (_) {
     // ignore
@@ -1450,7 +1534,7 @@ async function hydrateQuotaCacheFromDB() {
 async function loadAccountsPage({ reset = false } = {}) {
   const tbody = $("accounts-tbody");
   if (reset) accountsPage = 1;
-  if (tbody) tbody.innerHTML = `<tr><td colspan="9" class="g2a-muted">加载账号中…</td></tr>`;
+  if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="g2a-muted">加载账号中…</td></tr>`;
   accountsLoading = true;
   const seq = ++accountsLoadSeq;
   const q = (accountsSearchQuery || ($("acc-search") && $("acc-search").value) || "").trim();
@@ -1600,40 +1684,11 @@ function upsertAccountInList(partial) {
 function renderOneAccountRow(account) {
   if (!account || !account.id) return "";
   const a = account;
-  const p = a._pool || { id: a.id };
-  const enabled = p.enabled !== false;
-  const stackLen = Array.isArray(p.status_stack) ? p.status_stack.length : 0;
-  const cdCount = Number(p.cooldown_count || stackLen || 0) || 0;
-  const cooling = !!(p.in_cooldown || cdCount > 0 || stackLen > 0 || p.pool_status === "cooldown");
-  const quotaOff = p.disabled_for_quota;
-  const expired = !!(
-    p.pool_status === "expired"
-    || a.expired
-    || p.token_expired_at
-    || ["failed","expired","sso_failed","no_sso_removed","no_sso_deleted","sso_attempt"].includes(String(p.last_renew_status || ""))
-  );
-  const renewFails = Number(p.renew_fail_count || 0) || 0;
-  let poolLabel;
-  if (quotaOff) poolLabel = '<span class="g2a-tag bad">额度禁用</span>';
-  else if (expired) {
-    const tip = [
-      "已过期，已移出轮询",
-      renewFails ? `续期失败×${renewFails}` : "",
-      p.last_renew_error || p.token_expired_reason || p.last_error || "",
-      p.last_renew_status === "no_sso_removed" || p.last_renew_status === "no_sso_deleted" ? "无 SSO，续不上 AT 已删除" : "",
-    ].filter(Boolean).join(" · ");
-    poolLabel = `<span class="g2a-tag bad" title="${esc(tip)}">过期</span>`;
-  }
-  else if (!enabled) poolLabel = '<span class="g2a-tag bad">已禁用</span>';
-  else if (cooling) {
-    const n = cdCount > 0 ? cdCount : 1;
-    const tip = n > 1 ? `冷却中 · 叠加×${n} · 单次测活成功即恢复` : "冷却中 · 单次测活成功即恢复";
-    poolLabel = `<span class="g2a-tag warn" title="${esc(tip)}">冷却中</span>`;
-  }
-  else poolLabel = '<span class="g2a-tag ok">轮询中</span>';
-  const usage = `${p.success_count || 0}√ / ${p.fail_count || 0}× · 共 ${p.request_count || 0}`;
+  const meta = accountPoolMeta(a);
+  const p = meta.p;
+  const usage = (p.success_count || 0) + "√ / " + (p.fail_count || 0) + "× · 共 " + (p.request_count || 0);
   const refreshPill = a.has_refresh_token
-    ? '<span class="g2a-tag ok" title="可自动 refresh">可自动续期</span>'
+    ? '<span class="g2a-tag ok" title="可自动 refresh">可续期</span>'
     : '<span class="g2a-tag warn">无 refresh</span>';
   const ssoPill = a.has_sso
     ? '<span class="g2a-tag ok" title="账号库已保存 SSO cookie">SSO</span>'
@@ -1642,27 +1697,19 @@ function renderOneAccountRow(account) {
   const probeCell = fmtProbeCell(p.last_probe, p.last_error, p.blocked_model_ids);
   const checked = selectedAccountIds.has(a.id) ? "checked" : "";
   const expiryCell = fmtExpiry(a.expires_at);
-  return `
-    <tr data-acc-id="${esc(a.id)}">
-      <td><input type="checkbox" class="acc-check-one" data-id="${esc(a.id)}" ${checked} /></td>
-      <td>${esc(a.email || "—")}<div class="muted mono" style="font-size:0.72rem">${esc(a.id)}</div></td>
-      <td>${a.expired ? '<span class="g2a-tag bad">已过期</span>' : '<span class="g2a-tag ok">有效</span>'}</td>
-      <td>${poolLabel}</td>
-      <td class="g2a-muted" style="font-size:0.8rem">${usage}</td>
-      <td style="font-size:0.82rem;min-width:140px">${fmtQuotaCell({ ...p, id: a.id }, liveQ)}</td>
-      <td style="font-size:0.78rem;min-width:160px">${probeCell}</td>
-      <td style="font-size:0.8rem;min-width:150px">
-        ${expiryCell}
-        <div style="margin-top:6px">${refreshPill} ${ssoPill}</div>
-      </td>
-      <td class="g2a-actions">
-        <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="renew-one" data-id="${esc(a.id)}" ${a.has_refresh_token ? "" : "disabled title=\"无 refresh_token，无法续期\""}>续期</button>
-        <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="probe-one" data-id="${esc(a.id)}">模型测试</button>
-        <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="quota-one" data-id="${esc(a.id)}">额度</button>
-        <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="toggle-acc" data-id="${esc(a.id)}" data-on="${enabled ? 0 : 1}">${enabled ? "禁用" : "启用"}</button>
-        <button class="g2a-btn g2a-btn-danger g2a-btn-sm" data-act="rm-acc" data-id="${esc(a.id)}">移除</button>
-      </td>
-    </tr>`;
+  return (
+    '<tr data-acc-id="' + esc(a.id) + '">' +
+      '<td class="col-check"><input type="checkbox" class="acc-check-one" data-id="' + esc(a.id) + '" ' + checked + ' /></td>' +
+      '<td class="col-email"><div class="g2a-acc-email">' + esc(a.email || "—") + '</div><div class="g2a-acc-id">' + esc(a.id) + '</div></td>' +
+      '<td class="col-status">' + accountStatusCell(a, meta) + '</td>' +
+      '<td class="col-usage g2a-muted" style="font-size:0.8rem">' + usage + '</td>' +
+      '<td class="col-quota" style="font-size:0.82rem;min-width:140px">' + fmtQuotaCell(Object.assign({}, p, { id: a.id }), liveQ) + '</td>' +
+      '<td class="col-probe" style="font-size:0.78rem;min-width:150px">' + probeCell + '</td>' +
+      '<td class="col-expiry" style="font-size:0.8rem;min-width:150px">' + expiryCell +
+        '<div class="g2a-status-stack" style="margin-top:6px">' + refreshPill + ssoPill + '</div></td>' +
+      '<td class="col-ops">' + accountOpsCell(a, meta) + '</td>' +
+    '</tr>'
+  );
 }
 
 function patchAccountRowById(id) {
@@ -4377,14 +4424,6 @@ if (document.readyState !== "loading") {
 
 
 /* ── Events ─────────────────────────────────────────── */
-loadRegConfig().then(() => {
-  try { syncRegCaptchaProviderUI(); } catch (_) {}
-  try { syncRegMailProviderUI(); } catch (_) {}
-}).catch(() => {
-  try { syncRegCaptchaProviderUI(); } catch (_) {}
-  try { syncRegMailProviderUI(); } catch (_) {}
-});
-
 document.querySelectorAll(".sidebar .nav-btn").forEach(btn => {
   btn.onclick = () => switchTab(btn.dataset.tab);
 });
@@ -4635,7 +4674,7 @@ function setJsonIoProgress({
   const labelEl = $("json-io-progress-label");
   const detailEl = $("json-io-progress-detail");
   const wrap = $("json-io-progress-wrap");
-  if (fill) fill.style.width = pct + "%";
+  if (fill) fill.style.transform = `scaleX(${pct / 100})`;
   if (bar) bar.setAttribute("aria-valuenow", String(pct));
   if (pctEl) pctEl.textContent = pct + "%";
   if (labelEl) labelEl.textContent = label || "处理中…";
@@ -5065,7 +5104,7 @@ function setSsoProgress({
   const labelEl = $("sso-progress-label");
   const detailEl = $("sso-progress-detail");
   const wrap = $("sso-progress-wrap");
-  if (fill) fill.style.width = pct + "%";
+  if (fill) fill.style.transform = `scaleX(${pct / 100})`;
   if (bar) bar.setAttribute("aria-valuenow", String(pct));
   if (pctEl) pctEl.textContent = pct + "%";
   if (labelEl) labelEl.textContent = label || "SSO 导入中…";

@@ -1,0 +1,40 @@
+name: Quality gate
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-store.txt
+            grok-build-auth/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-store.txt -r grok-build-auth/requirements.txt
+
+      - name: Check public tree
+        run: python scripts/check_public_tree.py
+
+      - name: Compile
+        run: python -m compileall -q grok2api grok-build-auth
+
+      - name: Test
+        run: python -m unittest discover -s tests -v

@@ -121,6 +121,13 @@ def _http_timeouts() -> tuple[httpx.Timeout, httpx.Limits]:
 
 def _new_async_client(*, proxy: str | None = None) -> httpx.AsyncClient:
     timeout, limits = _http_timeouts()
+    try:
+        connect_retries = int(
+            os.getenv("GROK2API_HTTP_CONNECT_RETRIES", "1") or 1
+        )
+    except (TypeError, ValueError):
+        connect_retries = 1
+    connect_retries = max(0, min(3, connect_retries))
     kwargs: dict[str, Any] = {
         "timeout": timeout,
         "limits": limits,
@@ -137,6 +144,12 @@ def _new_async_client(*, proxy: str | None = None) -> httpx.AsyncClient:
                 **kwargs,
             )
     else:
+        # Only connection establishment is replayed. HTTP responses and stream
+        # reads are not retried, so POST semantics remain unchanged.
+        kwargs["transport"] = httpx.AsyncHTTPTransport(
+            retries=connect_retries,
+            limits=limits,
+        )
         client = httpx.AsyncClient(**kwargs)
     # Tag the loop this client was created under. Using a client after that
     # loop dies raises ``RuntimeError: Event loop is closed`` and is the main
@@ -209,6 +222,39 @@ def _is_local_infra_error(err: BaseException | str | None) -> bool:
     return any(n in low for n in needles)
 
 
+def _is_shared_transport_error(err: BaseException | str | None) -> bool:
+    """Connection failures belong to the shared route, not an account."""
+    current = err if isinstance(err, BaseException) else None
+    seen: set[int] = set()
+    shared_types = (
+        httpx.ConnectTimeout,
+        httpx.ConnectError,
+        httpx.ProxyError,
+        httpx.PoolTimeout,
+    )
+    while current is not None and id(current) not in seen:
+        if isinstance(current, shared_types):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    text = (
+        f"{type(err).__name__}: {err}"
+        if isinstance(err, BaseException)
+        else str(err or "")
+    ).lower()
+    return any(
+        marker in text
+        for marker in (
+            "connecttimeout",
+            "connect timeout",
+            "connecterror",
+            "proxyerror",
+            "pooltimeout",
+            "all connection attempts failed",
+        )
+    )
+
+
 def _note_account_pick(account_id: str | None) -> None:
     """Soft-mark account as in-use so concurrent workers diversify picks."""
     if not account_id:
@@ -226,39 +272,75 @@ def _report_upstream_failure(
     status_code: int | None = None,
     model: str | None = None,
     headers: dict | None = None,
-) -> None:
-    """account_pool.report_failure that skips local infra errors.
-
-    Event-loop / transport glitches are process-local; cooling the account
-    empties the pool and amplifies Claude Code → sub2api intermittent no-reply.
-    """
+) -> bool:
+    """Report account failures while separating shared transport outages."""
     if not auth_key:
-        return
+        return False
     if _is_local_infra_error(error):
         try:
             invalidate_http_clients()
         except Exception:
             pass
-        return
+        return False
+    if _is_shared_transport_error(error):
+        account_pool.release_account_pick(auth_key)
+        try:
+            from grok2api.store.pool_redis import note_shared_transport_failure
+
+            note_shared_transport_failure(type(error).__name__)
+        except Exception:
+            pass
+        try:
+            from grok2api.store.metrics import inc
+
+            inc("g2a_shared_transport_failures_total")
+        except Exception:
+            pass
+        return False
     try:
         account_pool.report_failure(
             auth_key,
-            error=str(error) if error is not None else None,
+            error=str(error) if error is not None else "",
             status_code=status_code,
             model=model,
             headers=headers,
         )
+        return True
     except TypeError:
-        # Older account_pool without headers kw.
         try:
             account_pool.report_failure(
                 auth_key,
-                error=str(error) if error is not None else None,
+                error=str(error) if error is not None else "",
                 status_code=status_code,
                 model=model,
             )
+            return True
         except Exception:
-            pass
+            return False
+    except Exception:
+        return False
+
+
+def _report_upstream_success(
+    auth_key: str | None,
+    *,
+    model: str | None = None,
+    timing: Any | None = None,
+) -> None:
+    """Read final timing inside the worker, after stream code marks first output."""
+    if not auth_key:
+        return
+    ttft_ms = None
+    if timing is not None:
+        try:
+            ttft_ms = timing.ttft_ms()
+        except Exception:
+            ttft_ms = None
+    account_pool.report_success(auth_key, model=model, ttft_ms=ttft_ms)
+    try:
+        from grok2api.store.pool_redis import note_shared_transport_success
+
+        note_shared_transport_success()
     except Exception:
         pass
 
@@ -3867,6 +3949,8 @@ def _admin_page(name: str = "index"):
         "login": "login.html",
         "keys": "keys.html",
         "accounts": "accounts.html",
+        "register": "register.html",
+        "import": "import.html",
         "models": "models.html",
         "guide": "guide.html",
         "settings": "settings.html",
@@ -3971,6 +4055,18 @@ async def admin_keys_page():
 @app.get("/admin/accounts/")
 async def admin_accounts_page():
     return _admin_or_404("accounts")
+
+
+@app.get("/admin/register")
+@app.get("/admin/register/")
+async def admin_register_page():
+    return _admin_or_404("register")
+
+
+@app.get("/admin/import")
+@app.get("/admin/import/")
+async def admin_import_page():
+    return _admin_or_404("import")
 
 
 @app.get("/admin/logs")
@@ -4326,7 +4422,12 @@ async def chat_completions(
             )
             timing.mark_upstream_headers()
             timing.mark_first_token(kind="content" if content else ("tool" if tool_calls else "done"))
-            await asyncio.to_thread(account_pool.report_success, creds.auth_key, model=model)
+            await asyncio.to_thread(
+                _report_upstream_success,
+                creds.auth_key,
+                model=model,
+                timing=timing,
+            )
             used = creds
             # Keep multi-turn memory on this account; rebind if failover
             if conv_fp:
@@ -4450,12 +4551,14 @@ async def chat_completions(
                 break
             continue
         except Exception as e:  # noqa: BLE001
+            transport_failure = _is_shared_transport_error(e)
+            error_text = f"{type(e).__name__}: {e}".rstrip(": ")
             _report_upstream_failure(
-                            creds.auth_key,
-                            error=str(e),
-                            status_code=502,
-                            model=model,
-                        )
+                creds.auth_key,
+                error=e,
+                status_code=502,
+                model=model,
+            )
             try:
                 from grok2api.store.metrics import inc
 
@@ -4470,12 +4573,14 @@ async def chat_completions(
                 protocol="openai",
                 stream=False,
                 status_code=502,
-                error=f"Proxy error: {e}",
-                detail={"message": f"Proxy error: {e}", "exc_type": type(e).__name__},
+                error=f"Proxy error: {error_text}",
+                detail={"message": f"Proxy error: {error_text}", "exc_type": type(e).__name__},
                 timing=timing,
             )
-            last_error = f"Proxy error: {e}"
-            last_status = 502
+            last_error = f"Proxy error: {error_text}"
+            last_status = 503 if transport_failure else 502
+            if transport_failure:
+                break
             continue
 
     # All accounts in chain failed — tell clients this is temporary/retryable when
@@ -4687,7 +4792,10 @@ async def _stream_proxy_with_failover_inner(
                     success_noted = True
                     asyncio.create_task(
                         asyncio.to_thread(
-                            account_pool.report_success, creds.auth_key, model=model
+                            _report_upstream_success,
+                            creds.auth_key,
+                            model=model,
+                            timing=timing,
                         )
                     )
                     if conversation_fp:
@@ -5293,13 +5401,14 @@ async def _stream_proxy_with_failover_inner(
                     pass
             return
         except Exception as e:  # noqa: BLE001
+            transport_failure = _is_shared_transport_error(e)
             _report_upstream_failure(
-                            creds.auth_key,
-                            error=str(e),
-                            status_code=502,
-                            model=model,
-                        )
-            last_err = str(e)
+                creds.auth_key,
+                error=e,
+                status_code=502,
+                model=model,
+            )
+            last_err = f"{type(e).__name__}: {e}".rstrip(": ")
             # Failover is still safe after role-only frames (no model bytes).
             # Only block failover once real content/tool frames were sent —
             # secondary relays treat mid-stream account switches as corruption.
@@ -5311,7 +5420,7 @@ async def _stream_proxy_with_failover_inner(
                     model=model,
                     protocol="openai",
                     stream=True,
-                    status_code=502,
+                    status_code=503 if transport_failure else 502,
                     latency_ms=timing.latency_ms() if timing is not None else None,
                     error=f"Proxy error: {last_err}",
                     detail={
@@ -5339,7 +5448,7 @@ async def _stream_proxy_with_failover_inner(
                 model=model,
                 protocol="openai",
                 stream=True,
-                status_code=502,
+                status_code=503 if transport_failure else 502,
                 latency_ms=timing.latency_ms() if timing is not None else None,
                 error=f"Proxy error: {last_err}",
                 detail={
@@ -5349,6 +5458,15 @@ async def _stream_proxy_with_failover_inner(
                 },
                 timing=timing,
             )
+            if transport_failure:
+                err_payload = {
+                    "id": chat_id,
+                    "object": "error",
+                    "error": {"message": last_err, "type": "transport_error"},
+                }
+                yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
             if idx < len(chain) - 1:
                 continue
             err_payload = {
@@ -5748,7 +5866,12 @@ async def anthropic_messages(
             content, reasoning, finish, usage, tool_calls = await _collect_completion(
                 url=url, headers=headers, body=body, account_id=creds.auth_key
             )
-            await asyncio.to_thread(account_pool.report_success, creds.auth_key, model=model)
+            await asyncio.to_thread(
+                _report_upstream_success,
+                creds.auth_key,
+                model=model,
+                timing=timing,
+            )
             if conv_fp:
                 if prefer_account and prefer_account != creds.auth_key:
                     await asyncio.to_thread(
@@ -5872,12 +5995,14 @@ async def anthropic_messages(
                 break
             continue
         except Exception as e:  # noqa: BLE001
+            transport_failure = _is_shared_transport_error(e)
+            error_text = f"{type(e).__name__}: {e}".rstrip(": ")
             _report_upstream_failure(
-                            creds.auth_key,
-                            error=str(e),
-                            status_code=502,
-                            model=model,
-                        )
+                creds.auth_key,
+                error=e,
+                status_code=502,
+                model=model,
+            )
             try:
                 from grok2api.store.metrics import inc
 
@@ -5891,13 +6016,15 @@ async def anthropic_messages(
                 model=model,
                 protocol="anthropic",
                 stream=False,
-                status_code=502,
-                error=f"Proxy error: {e}",
-                detail={"message": f"Proxy error: {e}", "exc_type": type(e).__name__},
+                status_code=503 if transport_failure else 502,
+                error=f"Proxy error: {error_text}",
+                detail={"message": f"Proxy error: {error_text}", "exc_type": type(e).__name__},
                 timing=timing,
             )
-            last_error = f"Proxy error: {e}"
-            last_status = 502
+            last_error = f"Proxy error: {error_text}"
+            last_status = 503 if transport_failure else 502
+            if transport_failure:
+                break
             continue
 
     final_status = last_status if last_status < 600 else 502
@@ -6180,7 +6307,10 @@ async def openai_responses(
                     account_id=creds.auth_key,
                 )
                 await asyncio.to_thread(
-                    account_pool.report_success, creds.auth_key, model=model
+                    _report_upstream_success,
+                    creds.auth_key,
+                    model=model,
+                    timing=timing,
                 )
                 if conv_fp:
                     if prefer_account and prefer_account != creds.auth_key:
@@ -6255,12 +6385,14 @@ async def openai_responses(
                     break
                 continue
             except Exception as e:  # noqa: BLE001
+                transport_failure = _is_shared_transport_error(e)
+                error_text = f"{type(e).__name__}: {e}".rstrip(": ")
                 _report_upstream_failure(
-                            creds.auth_key,
-                            error=str(e),
-                            status_code=502,
-                            model=model,
-                        )
+                    creds.auth_key,
+                    error=e,
+                    status_code=502,
+                    model=model,
+                )
                 try:
                     from grok2api.store.metrics import inc
 
@@ -6274,13 +6406,15 @@ async def openai_responses(
                     model=model,
                     protocol="openai_responses",
                     stream=want_stream,
-                    status_code=502,
-                    error=f"Proxy error: {e}",
-                    detail={"message": f"Proxy error: {e}", "exc_type": type(e).__name__},
+                    status_code=503 if transport_failure else 502,
+                    error=f"Proxy error: {error_text}",
+                    detail={"message": f"Proxy error: {error_text}", "exc_type": type(e).__name__},
                     timing=timing,
                 )
-                last_error = f"Proxy error: {e}"
-                last_status = 502
+                last_error = f"Proxy error: {error_text}"
+                last_status = 503 if transport_failure else 502
+                if transport_failure:
+                    break
                 continue
         final_status = last_status if last_status < 600 else 502
         friendly = _sanitize_upstream_error_message(last_error or "", final_status)
@@ -6396,9 +6530,10 @@ async def openai_responses(
                                 success_noted = True
                                 asyncio.create_task(
                                     asyncio.to_thread(
-                                        account_pool.report_success,
+                                        _report_upstream_success,
                                         creds.auth_key,
                                         model=model,
+                                        timing=timing,
                                     )
                                 )
                                 if conv_fp:
@@ -6834,7 +6969,9 @@ async def openai_responses(
                                 pass
                         return
                     except Exception as e:  # noqa: BLE001
-                        fail_msg = f"Proxy error: {e}"
+                        transport_failure = _is_shared_transport_error(e)
+                        error_text = f"{type(e).__name__}: {e}".rstrip(": ")
+                        fail_msg = f"Proxy error: {error_text}"
                         _record_usage_safe(
                             ok=False,
                             api_key_id=key_id,
@@ -6842,7 +6979,7 @@ async def openai_responses(
                             model=model,
                             protocol="openai_responses",
                             stream=True,
-                            status_code=502,
+                            status_code=503 if transport_failure else 502,
                             latency_ms=timing.latency_ms(),
                             error=fail_msg,
                             detail={
@@ -6862,11 +6999,18 @@ async def openai_responses(
                             return
                         _report_upstream_failure(
                             creds.auth_key,
-                            error=str(e),
+                            error=e,
                             status_code=502,
                             model=model,
                         )
                         last_error = fail_msg
+                        if transport_failure:
+                            try:
+                                for frame in streamer.fail(last_error):
+                                    yield frame
+                            except Exception:
+                                pass
+                            return
                         if idx < len(chain) - 1:
                             continue
                         try:
@@ -7169,7 +7313,10 @@ async def _stream_anthropic_with_failover_inner(
                     success_noted = True
                     asyncio.create_task(
                         asyncio.to_thread(
-                            account_pool.report_success, creds.auth_key, model=model
+                            _report_upstream_success,
+                            creds.auth_key,
+                            model=model,
+                            timing=timing,
                         )
                     )
                     if conversation_fp:
@@ -7669,13 +7816,15 @@ async def _stream_anthropic_with_failover_inner(
                     pass
             return
         except Exception as e:  # noqa: BLE001
+            transport_failure = _is_shared_transport_error(e)
+            error_text = f"{type(e).__name__}: {e}".rstrip(": ")
             _report_upstream_failure(
                 creds.auth_key,
-                error=str(e),
+                error=e,
                 status_code=502,
                 model=model,
             )
-            last_err = str(e)
+            last_err = error_text
             _record_usage_safe(
                 ok=False,
                 api_key_id=api_key_id,
@@ -7683,11 +7832,11 @@ async def _stream_anthropic_with_failover_inner(
                 model=model,
                 protocol="anthropic",
                 stream=True,
-                status_code=502,
+                status_code=503 if transport_failure else 502,
                 latency_ms=timing.latency_ms() if timing is not None else None,
-                error=f"Proxy error: {e}",
+                error=f"Proxy error: {error_text}",
                 detail={
-                    "message": f"Proxy error: {e}",
+                    "message": f"Proxy error: {error_text}",
                     "exc_type": type(e).__name__,
                     "stream_started": bool(stream_started),
                 },
@@ -7697,6 +7846,12 @@ async def _stream_anthropic_with_failover_inner(
             if stream_started:
                 for _term_ev in anth.anthropic_stream_terminal_error(
                     last_err or "proxy_error", err_type="api_error"
+                ):
+                    yield _term_ev
+                return
+            if transport_failure:
+                for _term_ev in anth.anthropic_stream_terminal_error(
+                    last_err or "transport_error", err_type="api_error"
                 ):
                     yield _term_ev
                 return
