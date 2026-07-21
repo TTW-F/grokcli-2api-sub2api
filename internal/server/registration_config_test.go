@@ -63,21 +63,22 @@ func TestMailSecretFitsSlot(t *testing.T) {
 }
 
 func TestSanitizeRegistrationMailSecretsMovesPollutedKeys(t *testing.T) {
+	const yydsFixture = "AC-notareal-yyds-fixture-000000"
 	cfg := map[string]any{
 		"mail_provider":    "moemail",
-		"moemail_api_key":  "AC-c1965a37122be549cc25724a",
+		"moemail_api_key":  yydsFixture,
 		"yyds_api_key":     "",
-		"gptmail_api_key":  "AC-c1965a37122be549cc25724a",
+		"gptmail_api_key":  yydsFixture,
 		"moemail_domain":   "lolicr.com",
 		"moemail_base_url": "",
 		"domain":           "lolicr.com",
-		"api_key":          "AC-c1965a37122be549cc25724a",
+		"api_key":          yydsFixture,
 	}
 	sanitizeRegistrationMailSecrets(cfg)
 	if cfg["moemail_api_key"] != "" {
 		t.Fatalf("polluted moemail key should be cleared, got %v", cfg["moemail_api_key"])
 	}
-	if cfg["yyds_api_key"] != "AC-c1965a37122be549cc25724a" {
+	if cfg["yyds_api_key"] != yydsFixture {
 		t.Fatalf("AC- should move to yyds, got %v", cfg["yyds_api_key"])
 	}
 	if cfg["gptmail_api_key"] != "" {
