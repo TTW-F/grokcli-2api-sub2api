@@ -53,6 +53,10 @@ type batchPickObserver interface {
 	LoadPenalties(context.Context, []string) map[string]int64
 }
 
+type schedulingPickObserver interface {
+	LoadSchedulingState(context.Context, []string) (map[string]int64, uint64)
+}
+
 type AffinityStore interface {
 	GetAffinity(context.Context, string) (string, error)
 	BindAffinity(context.Context, string, string) error
@@ -128,6 +132,9 @@ func DecodeChatRequest(reader io.Reader) (ChatRequest, error) {
 
 func (s *ChatService) Complete(ctx context.Context, request ChatRequest, candidates []pool.Candidate, mode string) (map[string]any, error) {
 	result, err := s.CompleteWithResult(ctx, request, candidates, mode)
+	if result.AccountID != "" {
+		defer s.releasePick(context.Background(), result.AccountID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -164,10 +171,12 @@ func (s *ChatService) CompleteWithResult(ctx context.Context, request ChatReques
 			// Intermediate + final losers: report so free-usage / 额度用完 bodies
 			// enter the cooldown pool even when a later account succeeds.
 			s.reportAccountFailure(account.ID, model, err)
+			if i < len(accounts)-1 {
+				s.releasePick(ctx, account.ID)
+			}
 			lastFailAccountID = account.ID
 			// Retryable/non-retryable both continue within short chain until exhausted.
 			if i == len(accounts)-1 {
-				s.releaseChain(ctx, chain)
 				if lastEmpty != nil {
 					return ChatResult{PreferAccount: prefer, FirstAccount: first, Fingerprint: fingerprint, Accounts: len(chain), Prep: prep, AccountID: lastFailAccountID}, lastEmpty
 				}
@@ -181,11 +190,9 @@ func (s *ChatService) CompleteWithResult(ctx context.Context, request ChatReques
 		_ = attempt.Body.Close()
 		if readErr != nil {
 			s.reportAccountFailure(attempt.Account.ID, model, readErr)
-			s.releaseChain(ctx, chain)
 			return ChatResult{PreferAccount: prefer, FirstAccount: first, Fingerprint: fingerprint, Accounts: len(chain), Prep: prep, AccountID: attempt.Account.ID}, readErr
 		}
 		if !collector.emptyModelOutput() {
-			s.releaseChainExcept(ctx, chain, attempt.Account.ID)
 			// Failover accounts must NOT steal the sticky pin — otherwise multi-turn
 			// cannot return to the cache-warm primary after cooldown ends.
 			failover := first != "" && attempt.Account.ID != first
@@ -201,9 +208,11 @@ func (s *ChatService) CompleteWithResult(ctx context.Context, request ChatReques
 		}
 		lastEmpty = &grok.UpstreamError{Status: 502, Body: "Upstream returned HTTP 200 with empty model output (no content/tool_calls)"}
 		s.reportAccountFailure(attempt.Account.ID, model, lastEmpty)
+		if i < len(accounts)-1 {
+			s.releasePick(ctx, attempt.Account.ID)
+		}
 		lastFailAccountID = attempt.Account.ID
 	}
-	s.releaseChain(ctx, chain)
 	if lastEmpty == nil {
 		lastEmpty = &grok.UpstreamError{Status: 502, Body: "Upstream returned HTTP 200 with empty model output (no content/tool_calls)"}
 	}
@@ -224,7 +233,12 @@ func (s *ChatService) OpenStream(ctx context.Context, request ChatRequest, candi
 	if err != nil {
 		return nil, err
 	}
-	return opened.Body, nil
+	return &releaseOnClose{
+		ReadCloser: opened.Body,
+		release: func() {
+			s.releasePick(context.Background(), opened.AccountID)
+		},
+	}, nil
 }
 
 func (s *ChatService) OpenStreamWithResult(ctx context.Context, request ChatRequest, candidates []pool.Candidate, mode string) (StreamOpen, error) {
@@ -298,7 +312,6 @@ func (s *ChatService) OpenStreamWithResult(ctx context.Context, request ChatRequ
 	for _, account := range primary {
 		opened, ok, err := openOne(account)
 		if ok {
-			s.releaseChainExcept(ctx, chain, opened.AccountID)
 			return opened, nil
 		}
 		// Sticky primary missed — drop the pin so the failover winner (and next
@@ -320,7 +333,6 @@ func (s *ChatService) OpenStreamWithResult(ctx context.Context, request ChatRequ
 			}
 			// Non-empty errors: still try rest if sticky-first; else fall through.
 			if !(stickyFirst && len(rest) > 0) {
-				s.releaseChain(ctx, chain)
 				if lastEmpty != nil {
 					return meta, lastEmpty
 				}
@@ -337,7 +349,6 @@ func (s *ChatService) OpenStreamWithResult(ctx context.Context, request ChatRequ
 		rest = nil
 		// If stickyFirst was false we already tried all in primary.
 		if !(stickyFirst && len(accounts) > 1) {
-			s.releaseChain(ctx, chain)
 			if lastEmpty == nil {
 				lastEmpty = &grok.UpstreamError{Status: 502, Body: "Upstream returned HTTP 200 with empty model output (no content/tool_calls)"}
 			}
@@ -354,7 +365,6 @@ func (s *ChatService) OpenStreamWithResult(ctx context.Context, request ChatRequ
 		}
 	}
 
-	s.releaseChain(ctx, chain)
 	if lastEmpty == nil {
 		lastEmpty = &grok.UpstreamError{Status: 502, Body: "Upstream returned HTTP 200 with empty model output (no content/tool_calls)"}
 	}
@@ -488,7 +498,6 @@ func (s *ChatService) parallelFirstByteOpen(
 			case <-done:
 			case <-time.After(150 * time.Millisecond):
 			}
-			s.releaseChainExcept(context.Background(), chain, r.opened.AccountID)
 			// Parallel path only after sticky miss — always rebind the winner.
 			s.bindAffinity(context.Background(), request, r.opened.AccountID)
 			return r.opened, nil
@@ -574,17 +583,22 @@ func (s *ChatService) prepareChain(ctx context.Context, request ChatRequest, can
 	}
 	candidates = append([]pool.Candidate(nil), candidates...)
 	fingerprint := ChatFingerprint(request)
-	// Skip second Redis affinity GET when server already pinned sticky to candidates[0]
-	// (RequestCount heavily boosted by listCandidatesForRequest).
-	alreadyPinned := len(candidates) > 0 && candidates[0].RequestCount <= -1_000_000_000
+	// Skip a second Redis affinity GET when the server already marked the pin.
+	alreadyPinned := len(candidates) > 0 && candidates[0].Preferred
 	if !alreadyPinned && s.AffinityStore != nil && fingerprint != "" {
 		preferAffinity(ctxOrBackground(ctx), candidates, s.AffinityStore, fingerprint)
 	}
+	sequence := uint64(0)
 	if s.PickObserver != nil {
-		adjustCandidatesForObserver(ctxOrBackground(ctx), candidates, s.PickObserver)
+		sequence = adjustCandidatesForObserver(ctxOrBackground(ctx), candidates, s.PickObserver)
 	}
 	// Never build a full-pool chain: Python caps failover attempts (default 4).
-	chain := pool.Chain(candidates, model, mode, now, defaultFailoverChain)
+	var chain []pool.Candidate
+	if sequence > 0 {
+		chain = pool.ChainAt(candidates, model, mode, now, defaultFailoverChain, sequence)
+	} else {
+		chain = pool.Chain(candidates, model, mode, now, defaultFailoverChain)
+	}
 	if len(chain) == 0 {
 		return "", nil, nil, pool.ErrNoEligibleAccounts
 	}
@@ -1596,27 +1610,6 @@ func (s *ChatService) releasePick(ctx context.Context, accountID string) {
 	s.PickObserver.ReleasePick(ctxOrBackground(ctx), accountID)
 }
 
-func (s *ChatService) releaseChain(ctx context.Context, chain []pool.Candidate) {
-	if s.PickObserver == nil {
-		return
-	}
-	for _, candidate := range chain {
-		s.releasePick(ctx, candidate.ID)
-	}
-}
-
-func (s *ChatService) releaseChainExcept(ctx context.Context, chain []pool.Candidate, keepID string) {
-	if s.PickObserver == nil {
-		return
-	}
-	for _, candidate := range chain {
-		if candidate.ID == keepID {
-			continue
-		}
-		s.releasePick(ctx, candidate.ID)
-	}
-}
-
 // clearStickyPins drops multi-turn pins for this request so a dead/cooling account
 // is not preferred on the next turn (which destroys prompt-cache hit rates).
 func (s *ChatService) clearStickyPins(ctx context.Context, request ChatRequest) {
@@ -1830,8 +1823,8 @@ func preferAffinity(ctx context.Context, candidates []pool.Candidate, store Affi
 	if idx < 0 {
 		return
 	}
-	// Strong sticky pin: move to front and massively prefer in least_used ordering.
-	candidates[idx].RequestCount -= 1_000_000_000
+	// Strong sticky pin: explicit marker survives every scheduling strategy.
+	candidates[idx].Preferred = true
 	if idx > 0 {
 		cand := candidates[idx]
 		copy(candidates[1:idx+1], candidates[0:idx])
@@ -1839,24 +1832,32 @@ func preferAffinity(ctx context.Context, candidates []pool.Candidate, store Affi
 	}
 }
 
-func adjustCandidatesForObserver(ctx context.Context, candidates []pool.Candidate, observer PickObserver) {
+func adjustCandidatesForObserver(ctx context.Context, candidates []pool.Candidate, observer PickObserver) uint64 {
 	if observer == nil || len(candidates) == 0 {
-		return
+		return 0
 	}
-	if batch, ok := observer.(batchPickObserver); ok {
-		ids := make([]string, 0, len(candidates))
-		for _, c := range candidates {
-			if id := strings.TrimSpace(c.ID); id != "" {
-				ids = append(ids, id)
-			}
+	ids := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if id := strings.TrimSpace(c.ID); id != "" {
+			ids = append(ids, id)
 		}
-		penalties := batch.LoadPenalties(ctx, ids)
+	}
+	apply := func(penalties map[string]int64) {
 		for i := range candidates {
 			if p := penalties[candidates[i].ID]; p > 0 {
 				candidates[i].RequestCount += p
 			}
 		}
-		return
+	}
+	if scheduler, ok := observer.(schedulingPickObserver); ok {
+		penalties, sequence := scheduler.LoadSchedulingState(ctx, ids)
+		apply(penalties)
+		return sequence
+	}
+	if batch, ok := observer.(batchPickObserver); ok {
+		penalties := batch.LoadPenalties(ctx, ids)
+		apply(penalties)
+		return 0
 	}
 	for i := range candidates {
 		penalty := observer.LoadPenalty(ctx, candidates[i].ID)
@@ -1865,6 +1866,7 @@ func adjustCandidatesForObserver(ctx context.Context, candidates []pool.Candidat
 		}
 		candidates[i].RequestCount += penalty
 	}
+	return 0
 }
 
 func ctxOrBackground(ctx context.Context) context.Context {
@@ -2209,6 +2211,18 @@ func (m *multiClose) Close() error {
 		return nil
 	}
 	return m.closer.Close()
+}
+
+type releaseOnClose struct {
+	io.ReadCloser
+	once    sync.Once
+	release func()
+}
+
+func (r *releaseOnClose) Close() error {
+	err := r.ReadCloser.Close()
+	r.once.Do(r.release)
+	return err
 }
 
 // reportAccountFailure notifies the optional FailureReporter about a failed

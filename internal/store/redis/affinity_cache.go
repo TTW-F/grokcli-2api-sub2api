@@ -10,6 +10,7 @@ import (
 // under multi-turn Codex bursts (same prompt_cache_key / response chain).
 type affinityCacheEntry struct {
 	accountID string
+	entry     *AffinityEntry
 	expires   time.Time
 }
 
@@ -57,9 +58,17 @@ const affinityLocalTTL = 30 * time.Minute
 const responseLocalTTL = 30 * time.Minute
 
 func affinityCacheGet(fingerprint string) (string, bool) {
+	entry, ok := affinityCacheGetEntry(fingerprint)
+	if !ok {
+		return "", false
+	}
+	return entry.AccountID, true
+}
+
+func affinityCacheGetEntry(fingerprint string) (*AffinityEntry, bool) {
 	fingerprint = stringsTrim(fingerprint)
 	if fingerprint == "" {
-		return "", false
+		return nil, false
 	}
 	now := time.Now()
 	affinityCacheMu.Lock()
@@ -69,19 +78,33 @@ func affinityCacheGet(fingerprint string) (string, bool) {
 		if ok {
 			delete(affinityCache, fingerprint)
 		}
-		return "", false
+		return nil, false
 	}
-	return entry.accountID, true
+	if entry.entry != nil {
+		cached := *entry.entry
+		return &cached, true
+	}
+	return &AffinityEntry{AccountID: entry.accountID}, true
 }
 
 func affinityCacheSet(fingerprint, accountID string) {
+	affinityCacheSetEntry(fingerprint, AffinityEntry{AccountID: accountID})
+}
+
+func affinityCacheSetEntry(fingerprint string, value AffinityEntry) {
 	fingerprint = stringsTrim(fingerprint)
-	accountID = stringsTrim(accountID)
+	value.AccountID = stringsTrim(value.AccountID)
+	accountID := value.AccountID
 	if fingerprint == "" || accountID == "" {
 		return
 	}
+	cached := value
 	affinityCacheMu.Lock()
-	affinityCache[fingerprint] = affinityCacheEntry{accountID: accountID, expires: time.Now().Add(affinityLocalTTL)}
+	affinityCache[fingerprint] = affinityCacheEntry{
+		accountID: accountID,
+		entry:     &cached,
+		expires:   time.Now().Add(affinityLocalTTL),
+	}
 	if len(affinityCache) > 8192 {
 		now := time.Now()
 		for k, v := range affinityCache {

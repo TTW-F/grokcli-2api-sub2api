@@ -23,6 +23,7 @@ var (
 
 // Slightly longer than previous 400ms: still fresh for kick/cooldown, fewer PG stampedes.
 const candidateCacheTTL = 1200 * time.Millisecond
+const candidateWindowSize = 256
 
 // GetPoolCandidate loads one account as a pick candidate (sticky TTFT / prompt-cache path).
 func (c *Connector) GetPoolCandidate(ctx context.Context, accountID string) (*pool.Candidate, error) {
@@ -99,7 +100,7 @@ func (c *Connector) ListPoolCandidates(ctx context.Context) ([]pool.Candidate, e
 			     OR COALESCE(a.payload->>'token', '') <> ''
 			  )
 			ORDER BY COALESCE(ap.weight, 1) DESC, COALESCE(ap.fail_count, 0) ASC, COALESCE(ap.request_count, 0) ASC, a.id ASC
-			LIMIT 32`)
+			LIMIT $1`, candidateWindowSize)
 		if err != nil {
 			return nil, err
 		}
