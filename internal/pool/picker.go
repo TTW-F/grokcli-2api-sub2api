@@ -1,15 +1,21 @@
 package pool
 
 import (
+	"container/heap"
 	"errors"
+	"hash/fnv"
+	"math"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/hm2899/grokcli-2api/internal/upstream/grok"
 )
 
 var ErrNoEligibleAccounts = errors.New("no eligible accounts")
+
+var localSequence atomic.Uint64
 
 type Candidate struct {
 	ID               string
@@ -24,6 +30,7 @@ type Candidate struct {
 	BlockedModels    map[string]any
 	RequestCount     int64
 	Weight           int
+	Preferred        bool
 }
 
 func (c Candidate) Eligible(model string, now time.Time) bool {
@@ -55,46 +62,143 @@ func Pick(candidates []Candidate, model, mode string, now time.Time) (Candidate,
 }
 
 func Chain(candidates []Candidate, model, mode string, now time.Time, max int) []Candidate {
+	return ChainAt(candidates, model, mode, now, max, localSequence.Add(1))
+}
+
+// ChainAt builds a bounded failover chain. The sequence provides cluster-wide
+// tie rotation when supplied by Redis; callers without Redis use Chain's local
+// monotonic sequence.
+func ChainAt(candidates []Candidate, model, mode string, now time.Time, max int, sequence uint64) []Candidate {
 	eligible := make([]Candidate, 0, len(candidates))
+	var sticky *Candidate
 	for _, candidate := range candidates {
 		if candidate.Eligible(model, now) {
+			if candidate.Preferred && sticky == nil {
+				copy := candidate
+				sticky = &copy
+				continue
+			}
 			eligible = append(eligible, candidate)
 		}
 	}
-	if len(eligible) == 0 {
+	if len(eligible) == 0 && sticky == nil {
 		return nil
 	}
-	sortCandidates(eligible, strings.ToLower(strings.TrimSpace(mode)))
-	if max <= 0 || max > len(eligible) {
-		max = len(eligible)
+	total := len(eligible)
+	if sticky != nil {
+		total++
 	}
-	return append([]Candidate(nil), eligible[:max]...)
+	if max <= 0 || max > total {
+		max = total
+	}
+	out := make([]Candidate, 0, max)
+	if sticky != nil && max > 0 {
+		out = append(out, *sticky)
+	}
+	remaining := max - len(out)
+	if remaining <= 0 {
+		return out
+	}
+	return append(out, topCandidates(eligible, strings.ToLower(strings.TrimSpace(mode)), remaining, sequence)...)
 }
 
-func sortCandidates(candidates []Candidate, mode string) {
-	sort.SliceStable(candidates, func(i, j int) bool {
-		a, b := candidates[i], candidates[j]
-		switch mode {
-		case "least_used":
-			if a.RequestCount != b.RequestCount {
-				return a.RequestCount < b.RequestCount
-			}
-		case "random":
-			// Keep Go migration deterministic until parity fixtures cover random mode.
-			if a.Weight != b.Weight {
-				return a.Weight > b.Weight
-			}
-		default: // round_robin: higher weight, then least used, then stable id.
-			// Sticky is force-pinned first by callers; this only ranks the rest.
-			if a.Weight != b.Weight {
-				return a.Weight > b.Weight
-			}
-			if a.RequestCount != b.RequestCount {
-				return a.RequestCount < b.RequestCount
-			}
+func topCandidates(candidates []Candidate, mode string, limit int, sequence uint64) []Candidate {
+	if limit <= 0 || len(candidates) == 0 {
+		return nil
+	}
+	if limit > len(candidates) {
+		limit = len(candidates)
+	}
+	h := &rankedHeap{mode: mode, sequence: sequence, items: make([]Candidate, 0, limit)}
+	heap.Init(h)
+	for _, candidate := range candidates {
+		if h.Len() < limit {
+			heap.Push(h, candidate)
+			continue
 		}
-		return a.ID < b.ID
+		if betterCandidate(candidate, h.items[0], mode, sequence) {
+			h.items[0] = candidate
+			heap.Fix(h, 0)
+		}
+	}
+	out := append([]Candidate(nil), h.items...)
+	sort.Slice(out, func(i, j int) bool {
+		return betterCandidate(out[i], out[j], mode, sequence)
 	})
+	return out
+}
+
+type rankedHeap struct {
+	items    []Candidate
+	mode     string
+	sequence uint64
+}
+
+func (h rankedHeap) Len() int { return len(h.items) }
+func (h rankedHeap) Less(i, j int) bool {
+	// Keep the worst selected candidate at the root for bounded replacement.
+	return betterCandidate(h.items[j], h.items[i], h.mode, h.sequence)
+}
+func (h rankedHeap) Swap(i, j int) { h.items[i], h.items[j] = h.items[j], h.items[i] }
+func (h *rankedHeap) Push(value any) {
+	h.items = append(h.items, value.(Candidate))
+}
+func (h *rankedHeap) Pop() any {
+	last := len(h.items) - 1
+	value := h.items[last]
+	h.items = h.items[:last]
+	return value
+}
+
+func betterCandidate(a, b Candidate, mode string, sequence uint64) bool {
+	switch mode {
+	case "least_used":
+		if a.RequestCount != b.RequestCount {
+			return a.RequestCount < b.RequestCount
+		}
+		if a.Weight != b.Weight {
+			return a.Weight > b.Weight
+		}
+	case "random":
+		ak, bk := weightedRandomKey(a, sequence), weightedRandomKey(b, sequence)
+		if ak != bk {
+			return ak < bk
+		}
+	default: // round_robin: prioritize weight/load, rotate equal candidates.
+		if a.Weight != b.Weight {
+			return a.Weight > b.Weight
+		}
+		if a.RequestCount != b.RequestCount {
+			return a.RequestCount < b.RequestCount
+		}
+		ar, br := tieRank(a.ID, sequence), tieRank(b.ID, sequence)
+		if ar != br {
+			return ar < br
+		}
+	}
+	return a.ID < b.ID
+}
+
+func weightedRandomKey(candidate Candidate, sequence uint64) float64 {
+	weight := candidate.Weight
+	if weight < 1 {
+		weight = 1
+	}
+	// Exponential-race sampling gives weighted random selection without replacement.
+	u := (float64(tieRank(candidate.ID, sequence)>>11) + 1) / (float64(uint64(1)<<53) + 1)
+	return -math.Log(u) / float64(weight)
+}
+
+func tieRank(id string, sequence uint64) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(id))
+	value := h.Sum64() ^ (sequence + 0x9e3779b97f4a7c15)
+	// SplitMix64 finalizer prevents adjacent sequence values from preserving order.
+	value ^= value >> 30
+	value *= 0xbf58476d1ce4e5b9
+	value ^= value >> 27
+	value *= 0x94d049bb133111eb
+	return value ^ (value >> 31)
 }
 
 func modelBlocked(blocked map[string]any, model string, now time.Time) bool {

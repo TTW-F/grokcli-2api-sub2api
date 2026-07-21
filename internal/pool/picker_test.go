@@ -2,6 +2,7 @@ package pool
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -44,6 +45,79 @@ func TestChainSortsAndLimits(t *testing.T) {
 	rr := Chain(candidates, "grok", "round_robin", now, 1)
 	if len(rr) != 1 || rr[0].ID != "heavy" {
 		t.Fatalf("unexpected weighted chain %#v", rr)
+	}
+}
+
+func TestChainLargePoolReturnsGlobalBestCandidates(t *testing.T) {
+	now := time.Unix(1000, 0)
+	candidates := make([]Candidate, 0, 1000)
+	for i := 999; i >= 0; i-- {
+		candidates = append(candidates, Candidate{
+			ID:           fmt.Sprintf("account-%04d", i),
+			Token:        "t",
+			Enabled:      true,
+			RequestCount: int64(i),
+			Weight:       1,
+		})
+	}
+	chain := Chain(candidates, "grok", "least_used", now, 6)
+	if len(chain) != 6 {
+		t.Fatalf("chain len=%d want 6", len(chain))
+	}
+	for i, candidate := range chain {
+		want := fmt.Sprintf("account-%04d", i)
+		if candidate.ID != want {
+			t.Fatalf("chain[%d]=%q want %q", i, candidate.ID, want)
+		}
+	}
+}
+
+func TestChainRandomModeDistributesHeads(t *testing.T) {
+	now := time.Unix(1000, 0)
+	candidates := make([]Candidate, 64)
+	for i := range candidates {
+		candidates[i] = Candidate{ID: fmt.Sprintf("account-%02d", i), Token: "t", Enabled: true, Weight: 1}
+	}
+	heads := map[string]struct{}{}
+	for i := 0; i < 64; i++ {
+		chain := ChainAt(candidates, "grok", "random", now, 6, uint64(i+1))
+		if len(chain) != 6 {
+			t.Fatalf("chain len=%d want 6", len(chain))
+		}
+		heads[chain[0].ID] = struct{}{}
+	}
+	if len(heads) < 8 {
+		t.Fatalf("random mode produced only %d distinct heads: %#v", len(heads), heads)
+	}
+}
+
+func TestChainKeepsStickyFirstInRandomMode(t *testing.T) {
+	now := time.Unix(1000, 0)
+	chain := ChainAt([]Candidate{
+		{ID: "normal-a", Token: "t", Enabled: true, Weight: 100},
+		{ID: "sticky", Token: "t", Enabled: true, Preferred: true, Weight: 1},
+		{ID: "normal-b", Token: "t", Enabled: true, Weight: 100},
+	}, "grok", "random", now, 2, 42)
+	if len(chain) != 2 || chain[0].ID != "sticky" {
+		t.Fatalf("sticky was not pinned first: %#v", chain)
+	}
+}
+
+func BenchmarkChainLargePool(b *testing.B) {
+	now := time.Unix(1000, 0)
+	candidates := make([]Candidate, 10_000)
+	for i := range candidates {
+		candidates[i] = Candidate{
+			ID:           fmt.Sprintf("account-%05d", i),
+			Token:        "t",
+			Enabled:      true,
+			RequestCount: int64((i * 7919) % 10007),
+			Weight:       1 + i%3,
+		}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = Chain(candidates, "grok", "least_used", now, 6)
 	}
 }
 

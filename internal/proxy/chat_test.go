@@ -174,6 +174,47 @@ func TestReleasePickCallsObserver(t *testing.T) {
 	}
 }
 
+func TestCompleteReleasesOnlyAttemptedFailures(t *testing.T) {
+	var attempts int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if attempts == 1 {
+			http.Error(w, "temporary", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	observer := &fakePickObserver{}
+	svc := &ChatService{
+		Client:       &grok.Client{BaseURL: upstream.URL + "/v1", HTTP: upstream.Client()},
+		PickObserver: observer,
+		Now:          func() time.Time { return time.Unix(1000, 0) },
+	}
+	result, err := svc.CompleteWithResult(t.Context(), ChatRequest{
+		Model: "grok",
+		Raw:   map[string]any{"model": "grok", "messages": []any{}},
+	}, []pool.Candidate{
+		{ID: "first", Token: "bad", Enabled: true, RequestCount: 0},
+		{ID: "winner", Token: "ok", Enabled: true, RequestCount: 1},
+		{ID: "unused", Token: "unused", Enabled: true, RequestCount: 2},
+	}, "least_used")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.AccountID != "winner" {
+		t.Fatalf("winner=%q", result.AccountID)
+	}
+	if got := strings.Join(observer.marked, ","); got != "first,winner" {
+		t.Fatalf("marked=%q", got)
+	}
+	if got := strings.Join(observer.released, ","); got != "first" {
+		t.Fatalf("released=%q; unattempted candidates must not be released", got)
+	}
+}
+
 func TestChatServiceCompleteRetriesEligibleChainBeforeCommit(t *testing.T) {
 	attempts := []string{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -220,7 +261,7 @@ func TestChatServiceCompleteRetriesEligibleChainBeforeCommit(t *testing.T) {
 	}
 }
 
-func TestChatServiceCompleteReleasesChainWhenAllFail(t *testing.T) {
+func TestChatServiceCompleteLeavesFinalFailureForCallerRelease(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": "rate"})
@@ -242,7 +283,79 @@ func TestChatServiceCompleteReleasesChainWhenAllFail(t *testing.T) {
 	if strings.Join(observer.marked, ",") != "a,b" {
 		t.Fatalf("marked = %#v", observer.marked)
 	}
-	if strings.Join(observer.released, ",") != "a,b" {
+	if strings.Join(observer.released, ",") != "a" {
+		t.Fatalf("released = %#v", observer.released)
+	}
+}
+
+func TestChatServiceOpenStreamReleasesOnClose(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"ok"}}]}
+
+data: [DONE]
+
+`)
+	}))
+	defer server.Close()
+
+	observer := &fakePickObserver{}
+	body, err := (&ChatService{
+		Client:       &grok.Client{BaseURL: server.URL + "/v1", HTTP: server.Client()},
+		PickObserver: observer,
+		Now:          func() time.Time { return time.Unix(1000, 0) },
+	}).OpenStream(t.Context(), ChatRequest{Model: "grok", Stream: true, Raw: map[string]any{"model": "grok"}}, []pool.Candidate{
+		{ID: "stream-account", Token: "token", Enabled: true},
+	}, "least_used")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(observer.marked) != 1 || observer.marked[0] != "stream-account" {
+		t.Fatalf("marked = %#v", observer.marked)
+	}
+	if err := body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(observer.released, ","); got != "stream-account" {
+		t.Fatalf("released = %#v", observer.released)
+	}
+	if err := body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(observer.released, ","); got != "stream-account" {
+		t.Fatalf("release must be idempotent, got %#v", observer.released)
+	}
+}
+
+func TestChatServiceCompleteWrapperReleasesFinalPick(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+`)
+	}))
+	defer server.Close()
+
+	observer := &fakePickObserver{}
+	payload, err := (&ChatService{
+		Client:       &grok.Client{BaseURL: server.URL + "/v1", HTTP: server.Client()},
+		PickObserver: observer,
+		Now:          func() time.Time { return time.Unix(1000, 0) },
+	}).Complete(t.Context(), ChatRequest{Model: "grok", Raw: map[string]any{"model": "grok"}}, []pool.Candidate{
+		{ID: "complete-account", Token: "token", Enabled: true},
+	}, "least_used")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload == nil {
+		t.Fatal("expected completion payload")
+	}
+	if got := strings.Join(observer.marked, ","); got != "complete-account" {
+		t.Fatalf("marked = %#v", observer.marked)
+	}
+	if got := strings.Join(observer.released, ","); got != "complete-account" {
 		t.Fatalf("released = %#v", observer.released)
 	}
 }

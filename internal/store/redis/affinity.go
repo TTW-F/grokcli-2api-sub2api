@@ -22,8 +22,8 @@ func (c *Client) GetAffinity(ctx context.Context, fingerprint string, ttl time.D
 	if fingerprint == "" {
 		return nil, nil
 	}
-	if accountID, ok := affinityCacheGet(fingerprint); ok {
-		return &AffinityEntry{AccountID: accountID}, nil
+	if entry, ok := affinityCacheGetEntry(fingerprint); ok {
+		return entry, nil
 	}
 	raw, err := c.Get(ctx, c.key("affinity", fingerprint))
 	if err != nil || strings.TrimSpace(raw) == "" {
@@ -37,7 +37,7 @@ func (c *Client) GetAffinity(ctx context.Context, fingerprint string, ttl time.D
 	// Hits/last_seen are refreshed on BindAffinity after a successful pick.
 	// This saves a Redis write RTT before upstream request (TTFT critical path).
 	_ = ttl
-	affinityCacheSet(fingerprint, entry.AccountID)
+	affinityCacheSetEntry(fingerprint, *entry)
 	return entry, nil
 }
 
@@ -67,7 +67,7 @@ func (c *Client) BindAffinity(ctx context.Context, fingerprint, accountID string
 	if err := c.setAffinity(ctx, fingerprint, entry, ttl); err != nil {
 		return err
 	}
-	affinityCacheSet(fingerprint, accountID)
+	affinityCacheSetEntry(fingerprint, entry)
 	return nil
 }
 
@@ -76,7 +76,11 @@ func (c *Client) ClearAffinity(ctx context.Context, fingerprint string) error {
 	if fingerprint == "" {
 		return nil
 	}
-	return c.Del(ctx, c.key("affinity", fingerprint))
+	if err := c.Del(ctx, c.key("affinity", fingerprint)); err != nil {
+		return err
+	}
+	affinityCacheDelete(fingerprint)
+	return nil
 }
 
 func (c *Client) setAffinity(ctx context.Context, fingerprint string, entry AffinityEntry, ttl time.Duration) error {

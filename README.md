@@ -1,19 +1,44 @@
-# grokcli-2api
+# grokcli-2api 高可靠优化版
 
 把 **Grok OIDC 登录态** 转成 **OpenAI / Anthropic 兼容 API**，并附带 Web 管理台：多 API Key、多账号轮询、设备码 / SSO / JSON 导入导出、协议注册。
 
-**当前版本：v2.0.3** · TempMail.lol · 注册日志低延迟 · empty-output 换号/模型封禁 · 邮件槽位隔离 · Go 主进程
+**优化分支：`optimize/high-performance-v2`** · **上游基线：v2.0.3** · Go 主进程
 
-[![GHCR](https://img.shields.io/badge/ghcr.io-hm2899%2Fgrokcli--2api-blue)](https://github.com/users/HM2899/packages/container/package/grokcli-2api)
-[![Release](https://img.shields.io/github/v/release/HM2899/grokcli-2api?display_name=tag)](https://github.com/HM2899/grokcli-2api/releases)
+[![Quality gate](https://github.com/TTW-F/grokcli-2api-sub2api/actions/workflows/quality.yml/badge.svg?branch=optimize/high-performance-v2)](https://github.com/TTW-F/grokcli-2api-sub2api/actions/workflows/quality.yml)
+[![Upstream](https://img.shields.io/badge/upstream-HM2899%2Fgrokcli--2api-555)](https://github.com/HM2899/grokcli-2api)
 
-| 镜像（全小写） | 说明 |
+本仓库是 [`HM2899/grokcli-2api`](https://github.com/HM2899/grokcli-2api) 的公开 fork。当前分支保留上游 v2.0.3 的 Go API、协议注册 sidecar、管理台与兼容协议，在此基础上增强多会话并发、大账号池调度、错误归因和发布可靠性。
+
+## 本优化分支新增内容
+
+| 方向 | 相对上游 v2.0.3 的改动 |
+|------|------------------------|
+| 大账号池选取 | PostgreSQL 活跃候选窗从 32 扩到 256；故障链用有界堆生成，复杂度由全量 `O(n log n)` 降为 `O(n log k)`，`k<=6` |
+| 多 Worker 公平性 | 接入已有 Redis 集群序列；序列、inflight 与运行质量通过单个 pipeline 批量读取，减少并发请求长期命中同一账号 |
+| 轮询策略修复 | `random` 从确定性排序改为带权无放回随机；`round_robin` 对同权重、同负载账号轮换；`least_used` 保持低使用优先 |
+| 原子并发槽 | Redis Lua 同步占用/释放 inflight；只标记真正开始尝试的账号，不再错误释放未尝试的故障链尾账号 |
+| 动态质量调度 | 按账号记录错误率和 TTFT EWMA；样本一小时有效，少量样本按置信度缩放，近期慢或不稳定账号自动降权 |
+| 会话粘性 | 使用显式 `Preferred` 标记，确保 Prompt Cache 绑定账号在三种轮询策略下都保持首选 |
+| 传输故障隔离 | TLS、DNS、断连等共享传输错误不再写成账号冷却或账号质量失败，避免网络抖动逐个清空号池 |
+| 前端发布 | 管理台资源构建显式 UTF-8/LF，Windows 与 Linux 生成相同哈希；构建后自动清理旧哈希文件 |
+| 开源门禁 | 新增私有文件/凭据扫描，GitHub Actions 校验静态资源、Python sidecar、Go 测试、Go 构建与调度基准 |
+
+10,000 个候选账号、故障链长度 6 的本地 Go 基准，从改造前约 `5.23 ms/op` 降至连续三次约 `0.37-0.45 ms/op`，约提升 11.6-14.1 倍。该数据用于同机回归，不代表所有硬件环境的绝对性能。
+
+实现细节见 [`docs/SCHEDULER.md`](docs/SCHEDULER.md)，旧优化迁移取舍见 [`docs/OPTIMIZATION_MIGRATION.md`](docs/OPTIMIZATION_MIGRATION.md)，fork 合并与上游回流步骤见 [`docs/OPEN_SOURCE.md`](docs/OPEN_SOURCE.md)。本分支为独立 Go 实现，没有复制 Sub2API 源码。
+
+> 当前优化尚未合并到 fork 的 `main`，也未包含在下方上游 GHCR 镜像中。使用优化版请从本分支源码构建。
+
+[![Upstream GHCR](https://img.shields.io/badge/upstream-ghcr.io%2Fhm2899%2Fgrokcli--2api-blue)](https://github.com/users/HM2899/packages/container/package/grokcli-2api)
+[![Upstream Release](https://img.shields.io/github/v/release/HM2899/grokcli-2api?display_name=tag&label=upstream)](https://github.com/HM2899/grokcli-2api/releases)
+
+| 上游镜像（全小写） | 说明 |
 |----------------|------|
-| `ghcr.io/hm2899/grokcli-2api:2.0.3` | 当前版本 |
-| `ghcr.io/hm2899/grokcli-2api:latest` | 最近 `v*` tag |
-| `ghcr.io/hm2899/grokcli-2api:edge` | `main` 最新 |
+| `ghcr.io/hm2899/grokcli-2api:2.0.3` | 上游基线，不含本分支新增优化 |
+| `ghcr.io/hm2899/grokcli-2api:latest` | 上游最近 `v*` tag |
+| `ghcr.io/hm2899/grokcli-2api:edge` | 上游 `main` 最新 |
 
-> **分支**：默认 `main`（Go 2.x）。纯 Python 快照在次要分支 [`python`](https://github.com/HM2899/grokcli-2api/tree/python)，发布时不会覆盖。
+> **上游分支**：默认 `main`（Go 2.x）。纯 Python 快照在上游次要分支 [`python`](https://github.com/HM2899/grokcli-2api/tree/python)。
 
 - **独立运行**：不依赖本地 Grok CLI / 浏览器 OAuth
 - **Hybrid 存储（默认强制）**：PostgreSQL 持久 + Redis 热状态 + 多 Worker
@@ -92,7 +117,7 @@
 ### 方式 A：Docker Compose（推荐）
 
 ```bash
-git clone https://github.com/HM2899/grokcli-2api.git
+git clone --branch optimize/high-performance-v2 https://github.com/TTW-F/grokcli-2api-sub2api.git grokcli-2api
 cd grokcli-2api
 cp .env.example .env
 # 编辑 .env：至少改 GROK2API_ADMIN_PASSWORD；生产请改 Postgres 密码

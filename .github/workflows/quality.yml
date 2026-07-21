@@ -1,0 +1,51 @@
+name: Quality gate
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check public tree
+        run: |
+          python -m unittest scripts.check_public_tree_test
+          python scripts/check_public_tree.py
+
+      - name: Verify generated admin assets
+        run: |
+          python scripts/build_admin_assets.py
+          git diff --exit-code -- static
+
+      - name: Compile Python sidecars
+        run: python -m compileall -q grok2api grok-build-auth scripts
+
+      - name: Test Go runtime
+        run: go test ./...
+
+      - name: Build Go commands
+        run: |
+          go build -o /tmp/grok2api ./cmd/grok2api
+          go build -o /tmp/grok2api-migrate ./cmd/grok2api-migrate
+
+      - name: Scheduler benchmark smoke
+        run: go test -run '^$' -bench BenchmarkChainLargePool -benchtime=50x ./internal/pool

@@ -16,3 +16,8 @@ vendors
 **/oauth_output
 **/accounts_output
 **/cliproxyapi_auth
+.serena
+GrokCli2Api.ps1
+IP池 API 文档.txt
+IP池 API 文档_清理版.md
+README_集成说明.md

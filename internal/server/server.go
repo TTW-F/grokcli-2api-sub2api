@@ -1161,6 +1161,9 @@ func recordChatUsage(r *http.Request, options Options, apiKey *auth.APIKeyRecord
 			}
 		}
 		recordRedisUsage(options, apiKeyID, accountID, model, prompt, completion, total, cacheRead, ok)
+		if ok && options.Redis != nil {
+			_ = options.Redis.RecordRuntimeQuality(ctx, accountID, true, ttftMS)
+		}
 	}()
 }
 
@@ -1188,9 +1191,14 @@ func reportChatPool(r *http.Request, options Options, accountID string, ok bool,
 		if cause != nil {
 			errText = cause.Error()
 		}
-		// Prefer upstream status/body when present (failover wraps).
+		// Only an HTTP/synthetic upstream response is attributable to an account.
+		// TLS/DNS/connection failures are shared transport faults and must not cool
+		// or degrade every account as failover walks the chain.
 		var upstream *grok.UpstreamError
-		if errors.As(cause, &upstream) && upstream != nil {
+		if !errors.As(cause, &upstream) || upstream == nil {
+			return
+		}
+		if upstream != nil {
 			if upstream.Status > 0 {
 				status = upstream.Status
 			}
@@ -1250,6 +1258,9 @@ func reportChatPool(r *http.Request, options Options, accountID string, ok bool,
 			_ = options.Store.ReportPoolFailure(ctx, failure)
 		}
 		touchRedisPool(options, accountID, false, errText, cooldown, status)
+		if options.Redis != nil {
+			_ = options.Redis.RecordRuntimeQuality(ctx, accountID, false, 0)
+		}
 	}()
 }
 
@@ -1959,7 +1970,7 @@ func serveResponses(w http.ResponseWriter, r *http.Request, options Options) {
 					copy(candidates[1:i+1], candidates[0:i])
 					candidates[0] = cand
 				}
-				candidates[0].RequestCount -= 1_000_000_000
+				candidates[0].Preferred = true
 				break
 			}
 		}
@@ -2323,6 +2334,9 @@ func recordResponsesUsage(r *http.Request, options Options, apiKey *auth.APIKeyR
 			}
 		}
 		recordRedisUsage(options, apiKeyID, accountID, model, prompt, completion, total, cacheRead, ok)
+		if ok && options.Redis != nil {
+			_ = options.Redis.RecordRuntimeQuality(ctx, accountID, true, ttftMS)
+		}
 	}()
 }
 
@@ -3213,6 +3227,9 @@ func recordAnthropicUsage(r *http.Request, options Options, apiKey *auth.APIKeyR
 			}
 		}
 		recordRedisUsage(options, apiKeyID, accountID, model, prompt, completion, total, cacheRead, ok)
+		if ok && options.Redis != nil {
+			_ = options.Redis.RecordRuntimeQuality(ctx, accountID, true, ttftMS)
+		}
 	}()
 }
 
@@ -5516,8 +5533,7 @@ func listCandidatesForRequest(ctx context.Context, options Options, chatReq prox
 					copy(candidates[1:i+1], candidates[0:i])
 					candidates[0] = cand
 				}
-				// Massive least_used boost so Chain keeps sticky first.
-				candidates[0].RequestCount -= 1_000_000_000
+				candidates[0].Preferred = true
 				break
 			}
 		}

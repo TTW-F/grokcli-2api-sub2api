@@ -26,7 +26,8 @@ ASSETS = {
 def main() -> None:
     manifest: dict[str, str] = {}
     for name, src in ASSETS.items():
-        data = src.read_bytes()
+        # Hash normalized UTF-8/LF bytes so Windows and Linux produce the same names.
+        data = src.read_text(encoding="utf-8").encode("utf-8")
         h = hashlib.sha1(data).hexdigest()[:10]
         out = DIST / (
             f"{name[:-3]}.{h}.js" if name.endswith(".js") else f"{name[:-4]}.{h}.css"
@@ -34,10 +35,13 @@ def main() -> None:
         out.write_bytes(data)
         manifest[name] = f"/static/dist/{out.name}"
         print("built", name, "->", manifest[name])
-    (DIST / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    (DIST / "manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
 
     for path in sorted(ADMIN.glob("*.html")):
-        html = path.read_text()
+        # Admin pages contain Chinese copy and must build consistently on Windows.
+        html = path.read_text(encoding="utf-8")
         html = re.sub(
             r'href="/static/css/admin-antd\.css[^"]*"',
             f'href="{manifest["admin-antd.css"]}"',
@@ -62,8 +66,21 @@ def main() -> None:
                 f'src="{hashed}"',
                 html,
             )
-        path.write_text(html)
+        path.write_text(html, encoding="utf-8", newline="\n")
         print("html", path.name)
+
+    active = {Path(value).name for value in manifest.values()}
+    logical_bases = [
+        name[:-3] if name.endswith(".js") else name[:-4] for name in ASSETS
+    ]
+    stale_name = re.compile(
+        rf"^(?:{'|'.join(re.escape(base) for base in logical_bases)})\.[0-9a-f]{{10}}\.(?:js|css)$"
+    )
+    # Keep static/dist bounded after a content hash changes.
+    for path in DIST.iterdir():
+        if path.name not in active and stale_name.match(path.name):
+            path.unlink()
+            print("removed", path.name)
     print("OK")
 
 

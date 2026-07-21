@@ -32,6 +32,31 @@ func TestAffinityLocalCacheRoundTrip(t *testing.T) {
 	}
 }
 
+func TestAffinityLocalCachePreservesMetadata(t *testing.T) {
+	affinityCacheMu.Lock()
+	affinityCache = map[string]affinityCacheEntry{}
+	affinityCacheMu.Unlock()
+
+	want := AffinityEntry{
+		AccountID:      "acc-1",
+		BoundAt:        10,
+		LastSeen:       20,
+		Hits:           3,
+		SessionFP:      "session-1",
+		PromptCacheKey: "pck-1",
+	}
+	affinityCacheSetEntry("fp-metadata", want)
+	got, ok := affinityCacheGetEntry("fp-metadata")
+	if !ok || got == nil || *got != want {
+		t.Fatalf("got %#v ok=%v", got, ok)
+	}
+	got.Hits = 99
+	again, ok := affinityCacheGetEntry("fp-metadata")
+	if !ok || again == nil || again.Hits != want.Hits {
+		t.Fatalf("cache entry was mutated through returned pointer: %#v", again)
+	}
+}
+
 func TestResponseLocalCacheRoundTrip(t *testing.T) {
 	affinityCacheMu.Lock()
 	responseCache = map[string]responseCacheEntry{}

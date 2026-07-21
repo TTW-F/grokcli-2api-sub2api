@@ -30,6 +30,9 @@ func TestRedisPoolPrimitivesIntegration(t *testing.T) {
 	accountID := "acc-1"
 	t.Cleanup(func() {
 		_, _ = client.command(context.Background(), "DEL", client.key("inflight", accountID), client.key("soft_used", accountID), client.key("cooldown", accountID), client.key("rr", "index"))
+		for _, field := range []string{"error_ewma", "ttft_ewma", "samples", "updated_at"} {
+			_, _ = client.command(context.Background(), "HDEL", client.key("runtime", field), accountID)
+		}
 	})
 
 	n, err := client.RRNext(ctx)
@@ -79,6 +82,35 @@ func TestRedisPoolPrimitivesIntegration(t *testing.T) {
 	}
 	if got != 0 {
 		t.Fatalf("after final release inflight = %d", got)
+	}
+
+	n, err = client.MarkPoolPick(ctx, accountID, 30, 30, time.Unix(123, 456000000))
+	if err != nil || n != 1 {
+		t.Fatalf("atomic mark n=%d err=%v", n, err)
+	}
+	if err := client.ReleaseInflight(ctx, accountID); err != nil {
+		t.Fatal(err)
+	}
+	// Duplicate release must stay at zero rather than creating/deleting another request's count.
+	if err := client.ReleaseInflight(ctx, accountID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = client.GetInflight(ctx, accountID); err != nil || got != 0 {
+		t.Fatalf("after duplicate release inflight=%d err=%v", got, err)
+	}
+	if err := client.RecordRuntimeQuality(ctx, accountID, true, 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.RecordRuntimeQuality(ctx, accountID, false, 0); err != nil {
+		t.Fatal(err)
+	}
+	_, quality, sequence := client.GetSchedulingState(ctx, []string{accountID})
+	if sequence < 2 {
+		t.Fatalf("shared sequence=%d", sequence)
+	}
+	q := quality[accountID]
+	if q.Samples != 2 || q.ErrorEWMA < 0.19 || q.ErrorEWMA > 0.21 || q.TTFTEWMA != 100 {
+		t.Fatalf("runtime quality=%#v", q)
 	}
 
 	stamp, err := client.MarkSoftUsed(ctx, accountID, 30, time.Unix(123, 456000000))
@@ -135,8 +167,18 @@ func TestRedisAffinityIntegration(t *testing.T) {
 	if entry == nil || entry.AccountID != "acc-a" || entry.SessionFP != "session-a" || entry.PromptCacheKey != "pck-a" {
 		t.Fatalf("unexpected affinity entry %#v", entry)
 	}
-	if entry.Hits < 2 {
-		t.Fatalf("hits = %d", entry.Hits)
+	if entry.Hits != 1 {
+		t.Fatalf("initial hits = %d", entry.Hits)
+	}
+	if err := client.BindAffinity(ctx, fingerprint, "acc-a", time.Minute, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	entry, err = client.GetAffinity(ctx, fingerprint, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry == nil || entry.Hits != 2 || entry.SessionFP != "session-a" || entry.PromptCacheKey != "pck-a" {
+		t.Fatalf("rebound affinity entry %#v", entry)
 	}
 	if err := client.ClearAffinity(ctx, fingerprint); err != nil {
 		t.Fatal(err)

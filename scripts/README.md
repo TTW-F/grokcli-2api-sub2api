@@ -7,6 +7,7 @@
 | 路径 | 说明 |
 |------|------|
 | `build_admin_assets.py` | 管理台静态资源打包（`static/js` → `static/dist`） |
+| `check_public_tree.py` | 发布前扫描私有运行文件与常见凭据形态 |
 | `upgrade_from_file_backend.sh` | file 后端 → hybrid（PG/Redis）升级迁移 |
 | `smoke_go_messages.sh` | Go messages 冒烟 |
 
