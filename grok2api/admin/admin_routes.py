@@ -1077,12 +1077,28 @@ async def list_accounts_route(
                     "last_probe": meta.get("last_probe"),
                     "blocked_model_ids": list(blocked.keys()),
                     "in_cooldown": in_cd,
+                    "pool_status": meta.get("pool_status") or (
+                        "quota_disabled" if meta.get("disabled_for_quota")
+                        else ("cooldown" if in_cd else ("disabled" if meta.get("enabled") is False else "normal"))
+                    ),
+                    "cooldown_count": int(meta.get("cooldown_count") or 0),
+                    "consecutive_fails": int(meta.get("consecutive_fails") or 0),
+                    "status_stack": meta.get("status_stack") or [],
+                    "renew_fail_count": int(meta.get("renew_fail_count") or 0),
+                    "last_renew_status": meta.get("last_renew_status"),
+                    "last_renew_error": meta.get("last_renew_error"),
+                    "token_expired_at": meta.get("token_expired_at"),
+                    "token_expired_reason": meta.get("token_expired_reason"),
                 }
 
+            # Authoritative exclusive buckets from SQL (same source as /status).
+            # Do NOT substitute account_status.active_count for pool.live —
+            # active_count means "token not expired", while pool.live means
+            # "currently rotatable" (excludes cooldown/quota/model_blocked/disabled).
             counts = pool_counts()
-            # live ≈ account rows with non-expired token; use page totals for chips
-            total = int(paged.get("total") or 0)
-            # cheap live estimate from account_status counts path
+            total = int(counts.get("total") or paged.get("total") or 0)
+            live = int(counts.get("live") or counts.get("rotatable") or 0)
+            enabled = int(counts.get("enabled") or live or 0)
             base_counts = accounts.account_status(include_accounts=False)
             return {
                 "store_source": "postgres",
@@ -1091,8 +1107,9 @@ async def list_accounts_route(
                 "auth_file_exists": base_counts.get("auth_file_exists"),
                 "auth_file_role": "mirror",
                 "logged_in": base_counts.get("logged_in"),
-                "account_count": base_counts.get("account_count") or total,
-                "active_count": base_counts.get("active_count") or total,
+                "account_count": int(base_counts.get("account_count") or total or 0),
+                # Keep token-live count separate from pool.rotatable.
+                "active_count": int(base_counts.get("active_count") or 0),
                 "account_mode": get_account_mode(),
                 "platform": base_counts.get("platform"),
                 "is_linux": base_counts.get("is_linux"),
@@ -1102,16 +1119,20 @@ async def list_accounts_route(
                 "accounts": page_items,
                 "pool": {
                     "mode": get_account_mode(),
-                    "total": counts.get("total") or total,
-                    "live": base_counts.get("active_count") or total,
-                    "enabled": counts.get("enabled") or total,
-                    "in_cooldown": counts.get("in_cooldown") or 0,
-                    "quota_disabled": counts.get("quota_disabled") or 0,
-                    "model_blocked": counts.get("model_blocked") or 0,
+                    "total": total,
+                    "live": live,
+                    "rotatable": int(counts.get("rotatable") or live),
+                    "enabled": enabled,
+                    "in_cooldown": int(counts.get("in_cooldown") or 0),
+                    "quota_disabled": int(counts.get("quota_disabled") or 0),
+                    "model_blocked": int(counts.get("model_blocked") or 0),
+                    "expired": int(counts.get("expired") or 0),
+                    "disabled": int(counts.get("disabled") or 0),
+                    "source": "postgres",
                 },
                 "page": paged.get("page") or 1,
                 "page_size": paged.get("page_size") or page_size,
-                "total": total,
+                "total": int(paged.get("total") or total),
                 "total_pages": paged.get("total_pages") or 1,
                 "q": (q or "").strip(),
                 "sort": paged.get("sort") or sort_key,
@@ -2515,6 +2536,31 @@ async def resume_email_registration_batch(
             f"恢复注册批次：{batch_id} remaining={result.get('remaining')} "
             f"reclaimed={result.get('reclaimed')}"
         ),
+        target_type="registration",
+        target_id=batch_id,
+    )
+    return result
+
+
+@router.post("/accounts/register-email/batches/{batch_id}/pause")
+async def pause_email_registration_batch(
+    batch_id: str,
+    request: Request,
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+):
+    """Pause new queue admission without cancelling in-flight registrations."""
+    require_admin(request, x_admin_token)
+    adapter = _require_register_adapter()
+    pause = getattr(adapter, "pause_registration_batch", None)
+    if not callable(pause):
+        raise HTTPException(status_code=501, detail="batch pause API not available")
+    result = pause(batch_id)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "pause failed")
+    audit_log(
+        request,
+        action="register.batch_pause",
+        summary=f"暂停注册批次：{batch_id}",
         target_type="registration",
         target_id=batch_id,
     )

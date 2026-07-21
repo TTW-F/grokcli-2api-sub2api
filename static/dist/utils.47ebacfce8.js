@@ -139,15 +139,36 @@ window.G2A = window.G2A || {};
 
   function setBusy(el, busy, label) {
     if (!el) return;
+    const tag = String(el.tagName || "").toLowerCase();
+    const isSl = tag.startsWith("sl-");
     if (busy) {
-      if (!el.dataset.label) el.dataset.label = el.textContent;
+      if (!el.dataset.label) el.dataset.label = (el.textContent || "").trim();
       el.classList.add("busy");
-      el.disabled = true;
-      if (label) el.textContent = label;
+      try { el.disabled = true; } catch (_) {}
+      try { el.setAttribute("disabled", ""); } catch (_) {}
+      if (label) {
+        if (isSl) {
+          // Preserve icons; replace only text nodes when possible.
+          const texts = Array.from(el.childNodes).filter((n) => n.nodeType === 3 && String(n.textContent || "").trim());
+          if (texts.length) texts[0].textContent = " " + label + " ";
+          else el.textContent = label;
+        } else {
+          el.textContent = label;
+        }
+      }
     } else {
       el.classList.remove("busy");
-      el.disabled = false;
-      if (el.dataset.label) el.textContent = el.dataset.label;
+      try { el.disabled = false; } catch (_) {}
+      try { el.removeAttribute("disabled"); } catch (_) {}
+      if (el.dataset.label) {
+        if (isSl) {
+          const texts = Array.from(el.childNodes).filter((n) => n.nodeType === 3);
+          if (texts.length) texts[texts.length - 1].textContent = " " + el.dataset.label + " ";
+          else el.textContent = el.dataset.label;
+        } else {
+          el.textContent = el.dataset.label;
+        }
+      }
     }
   }
 
@@ -182,9 +203,21 @@ window.G2A = window.G2A || {};
       btn.title = light ? "切换到黑夜模式" : "切换到白天模式";
       const ico = btn.querySelector(".ico");
       const label = btn.querySelector(".label");
-      if (ico) ico.textContent = light ? "🌙" : "☀️";
+      if (ico) {
+        // Prefer CSS mask icons; fall back to text only if no data-icon system.
+        if (ico.hasAttribute("data-icon") || ico.classList.contains("g2a-ico")) {
+          ico.setAttribute("data-icon", light ? "moon" : "sun");
+          ico.textContent = "";
+        } else {
+          ico.textContent = light ? "夜" : "日";
+        }
+      }
       if (label) label.textContent = light ? "黑夜" : "白天";
     });
+    // Keep Shoelace theme CSS in sync when present.
+    try {
+      if (typeof window.__g2aSyncShoelaceTheme === "function") window.__g2aSyncShoelaceTheme(t);
+    } catch (_) {}
     return t;
   }
 

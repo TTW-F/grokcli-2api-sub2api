@@ -2,9 +2,8 @@
 <html lang="zh-CN">
 <head>
 
-  
   <script>
-  /* g2a-asset-boot v2: recover at most once; never spin-reload forever */
+  /* g2a-asset-boot v3 */
   (function () {
     var KEY = "g2a_asset_reload_at";
     function reloadedRecently() {
@@ -44,7 +43,6 @@
           };
         } catch (e) {}
       }
-      // Wait a tick for deferred scripts; do NOT auto-reload unless scripts truly missing after short wait.
       var tries = 0;
       function attempt() {
         tries += 1;
@@ -52,7 +50,7 @@
           try { G2A.auth.initLoginPage(); } catch (e) { show(String(e && e.message || e)); }
           return;
         }
-        if (tries < 20) { setTimeout(attempt, 50); return; } // ~1s wait for script parse
+        if (tries < 20) { setTimeout(attempt, 50); return; }
         show("登录脚本加载不完整。点击重试。");
       }
       attempt();
@@ -60,10 +58,7 @@
   })();
   </script>
 
-
-
   <script>
-    // g2a-paint-lock: keep first paint continuous; never leave a blank black document.
     (function () {
       try {
         var t = localStorage.getItem("g2a_theme");
@@ -72,85 +67,140 @@
         }
         document.documentElement.setAttribute("data-theme", t);
         document.documentElement.style.colorScheme = t;
-        document.documentElement.style.background = t === "light" ? "#f5f7fb" : "#0a0a0f";
+        document.documentElement.style.background = t === "light" ? "#f4f6f9" : "#0b0f14";
         var tok = localStorage.getItem("g2a_admin_token") || "";
         var ts = Number(localStorage.getItem("g2a_admin_token_ts") || 0) || 0;
         var grace = tok && ts && (Date.now() - ts) < 7 * 24 * 3600 * 1000;
         if (tok || grace) document.documentElement.classList.add("g2a-has-session");
       } catch (e) {}
-      // Safety: if soft-nav busy class somehow persisted via bfcache, clear on pageshow.
       window.addEventListener("pageshow", function () {
         try { document.body && document.body.classList.remove("g2a-softnav-busy"); } catch (_) {}
       });
-      // If scripts hang, unstick busy dimmer after 12s.
       setTimeout(function () {
         try { document.body && document.body.classList.remove("g2a-softnav-busy"); } catch (_) {}
       }, 12000);
     })();
   </script>
 
-
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>任务日志 · grokcli-2api</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
-  <link rel="stylesheet" href="/static/dist/admin-antd.1031c5bb2f.css" />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@shoelace-style/shoelace@2.20.1/cdn/themes/dark.css" id="sl-theme-dark" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@shoelace-style/shoelace@2.20.1/cdn/themes/light.css" id="sl-theme-light" disabled />
+  <script type="module" src="https://cdn.jsdelivr.net/npm/@shoelace-style/shoelace@2.20.1/cdn/shoelace-autoloader.js"></script>
+  <script>
+    // Sync Shoelace theme with g2a theme before paint.
+    (function () {
+      function syncSlTheme(t) {
+        var dark = document.getElementById("sl-theme-dark");
+        var light = document.getElementById("sl-theme-light");
+        if (!dark || !light) return;
+        var isLight = t === "light";
+        dark.disabled = isLight;
+        light.disabled = !isLight;
+        document.documentElement.classList.toggle("sl-theme-light", isLight);
+        document.documentElement.classList.toggle("sl-theme-dark", !isLight);
+      }
+      try {
+        var t = localStorage.getItem("g2a_theme");
+        if (t !== "light" && t !== "dark") {
+          t = (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) ? "light" : "dark";
+        }
+        syncSlTheme(t);
+      } catch (e) {}
+      window.__g2aSyncShoelaceTheme = syncSlTheme;
+    })();
+  </script>
+<link rel="stylesheet" href="/static/dist/admin-antd.9bb064aa77.css" />
   <link rel="icon" href="/static/favicon.ico" type="image/x-icon" />
-
 </head>
 <body class="g2a-body" data-page="logs">
-  <div id="toast" class="g2a-message"></div>
+  <div id="toast" class="g2a-message" role="status" aria-live="polite"></div>
   <div class="g2a-layout" id="main-view">
-    <aside class="g2a-sider">
+    <aside class="g2a-sider" aria-label="主导航">
       <div class="g2a-brand">
-        <div class="g2a-logo">G</div>
-        <div>
+        <div class="g2a-logo" aria-hidden="true">G</div>
+        <div class="g2a-brand-text">
           <div class="g2a-brand-title">grokcli-2api</div>
           <div class="g2a-brand-sub"><span id="app-version">…</span> · Admin</div>
         </div>
       </div>
       <nav class="g2a-menu">
-        <a class="g2a-menu-item " href="/admin" data-page="overview"><span class="g2a-menu-ico">◫</span><span>概览</span></a>
-        <a class="g2a-menu-item " href="/admin/keys" data-page="keys"><span class="g2a-menu-ico">🔑</span><span>API Keys</span></a>
-        <a class="g2a-menu-item " href="/admin/accounts" data-page="accounts"><span class="g2a-menu-ico">👥</span><span>账号 / 轮询</span></a>
-        <a class="g2a-menu-item " href="/admin/usage" data-page="usage"><span class="g2a-menu-ico">Σ</span><span>用量</span></a>
-        <a class="g2a-menu-item is-active" href="/admin/logs" data-page="logs"><span class="g2a-menu-ico">📜</span><span>任务日志</span></a>
-        <a class="g2a-menu-item " href="/admin/models" data-page="models"><span class="g2a-menu-ico">▣</span><span>模型</span></a>
-        <a class="g2a-menu-item " href="/admin/settings" data-page="settings"><span class="g2a-menu-ico">⚙</span><span>系统设置</span></a>
-        <a class="g2a-menu-item " href="/admin/guide" data-page="guide"><span class="g2a-menu-ico">📘</span><span>接入指南</span></a>
+        <div class="g2a-menu-group">运营</div>
+        <a class="g2a-menu-item" href="/admin" data-page="overview"><span class="g2a-menu-ico" data-icon="overview" aria-hidden="true"></span><span>概览</span></a>
+        <a class="g2a-menu-item" href="/admin/usage" data-page="usage"><span class="g2a-menu-ico" data-icon="chart" aria-hidden="true"></span><span>用量</span></a>
+        <a class="g2a-menu-item is-active" href="/admin/logs" data-page="logs"><span class="g2a-menu-ico" data-icon="list" aria-hidden="true"></span><span>任务日志</span></a>
+        <div class="g2a-menu-group">账号</div>
+        <a class="g2a-menu-item" href="/admin/accounts" data-page="accounts"><span class="g2a-menu-ico" data-icon="users" aria-hidden="true"></span><span>账号池</span></a>
+        <a class="g2a-menu-item" href="/admin/register" data-page="register"><span class="g2a-menu-ico" data-icon="sparkle" aria-hidden="true"></span><span>协议注册</span></a>
+        <a class="g2a-menu-item" href="/admin/import" data-page="import"><span class="g2a-menu-ico" data-icon="download" aria-hidden="true"></span><span>导入导出</span></a>
+        <div class="g2a-menu-group">接入</div>
+        <a class="g2a-menu-item" href="/admin/keys" data-page="keys"><span class="g2a-menu-ico" data-icon="key" aria-hidden="true"></span><span>API Keys</span></a>
+        <a class="g2a-menu-item" href="/admin/models" data-page="models"><span class="g2a-menu-ico" data-icon="cube" aria-hidden="true"></span><span>模型</span></a>
+        <a class="g2a-menu-item" href="/admin/guide" data-page="guide"><span class="g2a-menu-ico" data-icon="book" aria-hidden="true"></span><span>接入指南</span></a>
+        <div class="g2a-menu-group">系统</div>
+        <a class="g2a-menu-item" href="/admin/settings" data-page="settings"><span class="g2a-menu-ico" data-icon="gear" aria-hidden="true"></span><span>系统设置</span></a>
       </nav>
       <div class="g2a-sider-foot">
-        <a href="/docs" target="_blank" rel="noopener">Swagger</a>
-        <a href="/health" target="_blank" rel="noopener">Health</a>
-        <a href="/metrics" target="_blank" rel="noopener">Metrics</a>
-        <button type="button" class="g2a-btn g2a-btn-default g2a-btn-block" id="btn-logout">退出登录</button>
+        <div class="g2a-sider-links">
+          <a href="/docs" target="_blank" rel="noopener">Swagger</a>
+          <a href="/health" target="_blank" rel="noopener">Health</a>
+          <a href="/metrics" target="_blank" rel="noopener">Metrics</a>
+        </div>
+        <button type="button" class="g2a-btn g2a-btn-default g2a-btn-block" id="btn-logout">
+          <span class="g2a-ico" data-icon="signout" aria-hidden="true"></span>
+          退出登录
+        </button>
       </div>
     </aside>
     <div class="g2a-main">
       <header class="g2a-header">
-        <div>
+        <div class="g2a-header-title">
           <h1 id="page-title">任务日志</h1>
           <p id="page-sub">查询后台任务结果（协议注册、SSO 导入、测活、Token 续期等）</p>
         </div>
         <div class="g2a-header-actions">
           <span id="status-pill" class="g2a-tag">—</span>
-          <button type="button" class="g2a-theme-toggle" data-theme-toggle aria-label="切换主题"><span class="ico">☀️</span><span class="label">白天</span></button>
-          <button type="button" class="g2a-btn g2a-btn-default" id="btn-refresh">刷新</button>
+          <button type="button" class="g2a-theme-toggle" data-theme-toggle aria-label="切换主题">
+            <span class="ico g2a-ico" data-icon="sun" aria-hidden="true"></span>
+            <span class="label">白天</span>
+          </button>
+          <button type="button" class="g2a-btn g2a-btn-default" id="btn-refresh">
+            <span class="g2a-ico" data-icon="refresh" aria-hidden="true"></span>
+            刷新
+          </button>
         </div>
       </header>
       <div class="g2a-mobile-nav" id="mobile-nav"></div>
       <div class="g2a-content">
-
-<section class="g2a-card">
+<section class="g2a-card g2a-card-flush">
   <div class="g2a-card-head">
     <div>
       <h3>任务日志</h3>
-      <p>后台 / 长任务结果（协议注册、SSO 导入、测活、Token 续期等），保存在 PostgreSQL，可按类型 / 状态 / 关键词查询。</p>
+      <p>注册 / SSO / 测活 / 续期等后台任务结果（PostgreSQL）。</p>
     </div>
     <div class="g2a-actions">
-      <button class="g2a-btn g2a-btn-default" id="btn-logs-reload">刷新</button>
+      <sl-button id="btn-logs-reload" size="small">
+        <sl-icon slot="prefix" name="arrow-clockwise"></sl-icon>刷新
+      </sl-button>
+    </div>
+  </div>
+  <div id="logs-kpi" class="g2a-kpi-row">
+    <div class="g2a-kpi"><span class="k">本页</span><span class="v" id="logs-k-page">—</span></div>
+    <div class="g2a-kpi is-ok"><span class="k">成功</span><span class="v" id="logs-k-ok">—</span></div>
+    <div class="g2a-kpi is-warn"><span class="k">部分</span><span class="v" id="logs-k-partial">—</span></div>
+    <div class="g2a-kpi is-bad"><span class="k">失败</span><span class="v" id="logs-k-err">—</span></div>
+  </div>
+</section>
+
+<section class="g2a-card g2a-card-table">
+  <div class="g2a-card-head">
+    <div>
+      <h3>查询</h3>
+      <p>按类型 / 状态 / 关键词过滤。</p>
     </div>
   </div>
   <div class="g2a-form-row" style="gap:10px;flex-wrap:wrap;margin-bottom:12px">
@@ -184,7 +234,7 @@
       </select>
     </div>
     <div class="g2a-field" style="align-self:end">
-      <button class="g2a-btn g2a-btn-primary" id="btn-logs-search">查询</button>
+      <sl-button variant="primary" id="btn-logs-search">查询</sl-button>
     </div>
   </div>
   <div id="logs-info" class="g2a-muted" style="margin-bottom:8px">—</div>
@@ -196,7 +246,7 @@
           <th style="width:120px">类型</th>
           <th style="width:100px">状态</th>
           <th>摘要</th>
-          <th style="width:140px">进度</th>
+          <th style="width:160px">进度</th>
           <th style="width:70px">结果</th>
         </tr>
       </thead>
@@ -213,13 +263,15 @@
   <pre id="logs-detail" class="g2a-log is-empty hidden" style="margin-top:12px" hidden>—</pre>
 </section>
 
+
       </div>
     </div>
   </div>
-  <script src="/static/dist/utils.360f09cd20.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
-  <script src="/static/dist/api.c4edde3d16.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
-  <script src="/static/dist/state.da9974e23b.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
-  <script src="/static/dist/auth.fa7b1e0e4d.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
-  <script src="/static/dist/core.d60204b9f3.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
+  <script src="/static/dist/utils.47ebacfce8.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
+  <script src="/static/dist/api.3dc0e85641.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
+  <script src="/static/dist/state.5846ce62e4.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
+  <script src="/static/dist/auth.539061a1a7.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
+  <script src="/static/dist/core.b361390452.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
+
 </body>
 </html>

@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 GBA = ROOT / "grok-build-auth"
 DATA_DIR = ROOT / "data"
 REGISTER_SSO_DIR = DATA_DIR / "register_sso"
-ADAPTER_BUILD = "v1.9.81-reg-sso-account-persist"
+ADAPTER_BUILD = "v1.9.91-reg-sso-writable"
 # Newly registered accounts often need a short settle window before probe.
 REGISTER_PROBE_DELAY_SEC = float(
     os.environ.get("GROK2API_REG_PROBE_DELAY_SEC", "30") or 30
@@ -986,8 +986,23 @@ def _make_email_receiver(
         raise ValueError(
             "Mail API key missing. Set GROK2API_MOEMAIL_API_KEY or pass api_key."
         )
-    base = (base_url or MOEMAIL_BASE_URL).rstrip("/")
-    prov = normalize_mail_provider(mail_provider, base_url=base)
+    # Resolve provider first so we never feed MoeMail's placeholder base URL
+    # into YYDS/GPTMail/CFMail clients (that made domain auto-fetch return []).
+    prov = normalize_mail_provider(mail_provider, base_url=base_url)
+    if prov == "yyds":
+        from grok2api.upstream.moemail import normalize_yyds_base_url
+
+        base = normalize_yyds_base_url(base_url).rstrip("/")
+    elif prov == "gptmail":
+        from grok2api.upstream.moemail import normalize_gptmail_base_url
+
+        base = normalize_gptmail_base_url(base_url).rstrip("/")
+    elif prov == "cfmail":
+        from grok2api.upstream.moemail import normalize_cfmail_base_url
+
+        base = normalize_cfmail_base_url(base_url).rstrip("/")
+    else:
+        base = (base_url or MOEMAIL_BASE_URL or "").rstrip("/")
     # YYDS/GPTMail/CFMail: empty domain means provider-side auto/random pick.
     # Never bleed MoeMail's MOEMAIL_DOMAIN (default example.com) into them.
     if prov in {"yyds", "gptmail", "cfmail"}:
@@ -1131,6 +1146,115 @@ def _make_email_receiver(
         provider=prov,
         token=token,
     )
+
+
+def _ensure_email_code_dispatched(send_result: Any, email: str, receiver: Any) -> None:
+    """Fail fast when xAI rejected the email-code RPC before delivery."""
+    if not hasattr(send_result, "ok") or send_result.ok is not False:
+        return
+    provider = str(getattr(receiver, "provider", "") or "").strip().lower()
+    domain = str(email or "").strip().lower().rsplit("@", 1)[-1]
+    if provider == "yyds" and domain and domain != email:
+        try:
+            from grok2api.upstream.moemail import quarantine_yyds_domain
+
+            quarantine_yyds_domain(domain)
+        except Exception:
+            pass
+    http_status = getattr(send_result, "http_status", None)
+    grpc_status = getattr(send_result, "grpc_status", None)
+    raw = getattr(send_result, "raw", b"") or b""
+    reason = "empty response" if not raw else "gRPC rejection"
+    raise RuntimeError(
+        "xAI rejected email validation request "
+        f"({reason}; http={http_status}, grpc={grpc_status}, domain={domain or 'unknown'})"
+    )
+
+
+def _run_post_import_probe(
+    sid: str,
+    imported_ids: list[str],
+    imported_accounts: list[dict[str, Any]],
+) -> None:
+    """Probe imported accounts outside the registration worker pool."""
+    probe_summaries: list[dict[str, Any]] = []
+    try:
+        import grok2api.pool.model_health as model_health
+
+        for aid in imported_ids:
+            try:
+                result = model_health.probe_single_account(
+                    aid, None, auto_disable=True, source="register"
+                )
+                detail = result.get("result") if isinstance(result, dict) else None
+                if not isinstance(detail, dict):
+                    detail = result if isinstance(result, dict) else {}
+                error_text = (
+                    detail.get("error")
+                    or detail.get("message")
+                    or (result.get("error") if isinstance(result, dict) else None)
+                    or ""
+                )
+                probe_summaries.append(
+                    {
+                        "account_id": aid,
+                        "ok": bool(result.get("ok") if isinstance(result, dict) else False),
+                        "model": detail.get("model")
+                        or (result.get("model") if isinstance(result, dict) else None),
+                        "error": str(error_text)[:180] if error_text else None,
+                        "latency_ms": detail.get("latency_ms")
+                        or detail.get("elapsed_ms")
+                        or detail.get("duration_ms"),
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                probe_summaries.append(
+                    {"account_id": aid, "ok": False, "error": str(exc)[:180]}
+                )
+    except Exception as exc:  # noqa: BLE001
+        probe_summaries.append(
+            {
+                "account_id": None,
+                "ok": False,
+                "error": f"probe module error: {exc}"[:180],
+            }
+        )
+    probe = {
+        "scheduled": False,
+        "count": len(probe_summaries),
+        "ok": sum(1 for item in probe_summaries if item.get("ok")),
+        "fail": sum(1 for item in probe_summaries if not item.get("ok")),
+        "results": probe_summaries,
+    }
+    with _lock:
+        cur = _sessions.get(sid) or _load_reg_sess(sid) or {"id": sid}
+        cur = dict(cur)
+        cur["probe"] = probe
+        cur["imported_account_ids"] = imported_ids
+        cur["imported_accounts"] = imported_accounts
+        cur["updated_at"] = _now()
+        cur["message"] = (
+            f"imported via sso_to_auth_json ({len(imported_ids)} account(s)); "
+            f"probe ok={probe['ok']} fail={probe['fail']} [{ADAPTER_BUILD}]"
+        )
+        _sessions[sid] = cur
+        _mirror_reg_sess(sid, dict(cur))
+
+
+def _schedule_post_import_probe(
+    sid: str,
+    imported_ids: list[str],
+    imported_accounts: list[dict[str, Any]],
+    delay_sec: float,
+) -> None:
+    timer = threading.Timer(
+        max(0.0, float(delay_sec or 0.0)),
+        _run_post_import_probe,
+        args=(sid, list(imported_ids), list(imported_accounts)),
+    )
+    timer.daemon = True
+    timer.name = f"gba-probe-{sid[-8:]}"
+    timer.start()
 
 
 def _proxy_url() -> str:
@@ -1500,19 +1624,8 @@ def start_registration(
     except Exception:
         mail_prov = (mail_provider or "moemail").strip().lower() or "moemail"
 
-    # Single job — keep original response shape for UI compatibility.
-    if n == 1:
-        return _start_one_registration(
-            yescaptcha_key=key,
-            proxy=proxy_val,
-            moemail_api_key=moemail_api_key,
-            moemail_base_url=moemail_base_url,
-            prefix=prefix,
-            domain=domain,
-            expiry_ms=expiry_ms,
-            mail_provider=mail_prov,
-        )
-
+    # Always use batch runner so pause/resume/stop and UI tracking share one path.
+    # count==1 still returns first-session fields for back-compat.
     batch_id = f"batch_{uuid.uuid4().hex[:12]}"
     # Snapshot keeps the full multi-line text so resume / UI can re-parse the pool.
     proxy_snapshot = (proxy or "\n".join(proxy_pool) or proxy_val or "").strip()
@@ -1738,6 +1851,7 @@ def _spawn_batch_runner(
         b = _batches.get(bid) or dict(batch)
         b["status"] = "running"
         b["cancel_requested"] = False
+        b["pause_requested"] = False
         b["concurrency"] = workers
         b["stagger_ms"] = stagger
         b["runner_alive"] = True
@@ -1764,6 +1878,7 @@ def _spawn_batch_runner(
         prior_finished = int(b.get("finished") or 0)
         prior_ok = int(b.get("ok_count") or 0)
         prior_fail = int(b.get("fail_count") or 0)
+        prior_cancelled = int(b.get("cancelled_count") or 0)
         b["message"] = (
             f"starting remaining={remaining} threads={workers}"
             + (f" already_done={prior_finished}" if prior_finished else "")
@@ -1773,10 +1888,12 @@ def _spawn_batch_runner(
             b["finished"] = 0
             b["ok_count"] = 0
             b["fail_count"] = 0
+            b["cancelled_count"] = 0
         else:
             b["finished"] = prior_finished
             b["ok_count"] = prior_ok
             b["fail_count"] = prior_fail
+            b["cancelled_count"] = prior_cancelled
         _batches[bid] = b
         _mirror_reg_batch(bid, dict(b))
 
@@ -1788,6 +1905,7 @@ def _spawn_batch_runner(
             _seed = dict(_batches.get(bid) or batch or {})
         finished = int(_seed.get("finished") or 0)
         ok_n = int(_seed.get("ok_count") or 0)
+        cancelled_n = int(_seed.get("cancelled_count") or 0)
         fail_n = int(_seed.get("fail_count") or 0)
         stop_renew = False
         # Feed the pool gradually: only keep ~workers(+prefetch) jobs prepared
@@ -1840,6 +1958,48 @@ def _spawn_batch_runner(
                 pass
             return False
 
+        def _batch_pause_requested() -> bool:
+            """Read the durable pause flag so another API worker can pause us."""
+            with _lock:
+                local = _batches.get(bid) or {}
+            local_updated = float(local.get("updated_at") or 0)
+            paused = bool(local.get("pause_requested")) or str(
+                local.get("status") or ""
+            ).lower() == "paused"
+            if not _reg_redis():
+                return paused
+            try:
+                from grok2api.store import sessions_redis
+
+                remote = sessions_redis.reg_batch_get(bid)
+                if not isinstance(remote, dict):
+                    return paused
+                remote_updated = float(remote.get("updated_at") or 0)
+                if remote_updated < local_updated:
+                    return paused
+                remote_paused = bool(remote.get("pause_requested")) or str(
+                    remote.get("status") or ""
+                ).lower() == "paused"
+                with _lock:
+                    cur = _batches.get(bid) or dict(remote)
+                    cur["pause_requested"] = remote_paused
+                    if remote_paused and not cur.get("cancel_requested"):
+                        cur["status"] = "paused"
+                        cur["message"] = remote.get("message") or "queue paused"
+                    elif (
+                        not remote_paused
+                        and str(cur.get("status") or "").lower() == "paused"
+                    ):
+                        cur["status"] = "running"
+                        cur["message"] = remote.get("message") or "queue resumed"
+                    cur["updated_at"] = max(
+                        float(cur.get("updated_at") or 0), remote_updated
+                    )
+                    _batches[bid] = cur
+                return remote_paused
+            except Exception:
+                return paused
+
         def _renew_loop() -> None:
             while not stop_renew:
                 time.sleep(max(5.0, REG_BATCH_RUNNER_LOCK_TTL / 3))
@@ -1859,6 +2019,19 @@ def _spawn_batch_runner(
                                 "error",
                             ):
                                 bb["status"] = "stopping"
+                            bb["updated_at"] = _now()
+                            bb["runner_alive"] = True
+                            _mirror_reg_batch(bid, dict(bb))
+                elif _batch_pause_requested():
+                    with _lock:
+                        bb = _batches.get(bid)
+                        if bb is not None and not bb.get("cancel_requested"):
+                            bb["pause_requested"] = True
+                            bb["status"] = "paused"
+                            bb["message"] = (
+                                f"queue paused at {finished}/{int(bb.get('count') or 0)}; "
+                                f"inflight={len(in_flight)}"
+                            )
                             bb["updated_at"] = _now()
                             bb["runner_alive"] = True
                             _mirror_reg_batch(bid, dict(bb))
@@ -2001,40 +2174,65 @@ def _spawn_batch_runner(
             }
 
         def _note_result(idx: int, r: dict[str, Any] | None = None, exc: Exception | None = None) -> None:
-            nonlocal finished, ok_n, fail_n
+            nonlocal finished, ok_n, fail_n, cancelled_n
             finished += 1
             if exc is not None:
-                fail_n += 1
-                errors.append(f"#{idx}: {exc}")
+                if isinstance(exc, _RegCancelled) or "cancelled" in str(exc).lower():
+                    cancelled_n += 1
+                    errors.append(f"#{idx}: cancelled ({exc})")
+                else:
+                    fail_n += 1
+                    errors.append(f"#{idx}: {exc}")
             elif not isinstance(r, dict):
                 fail_n += 1
                 errors.append(f"#{idx}: empty result")
             elif r.get("ok"):
                 ok_n += 1
             else:
-                fail_n += 1
-                errors.append(
-                    f"#{idx}: {r.get('error') or r.get('status') or 'failed'}"
-                )
+                st = str(r.get("status") or "").strip().lower()
+                err = str(r.get("error") or "").strip().lower()
+                if st in {"cancelled", "stopped"} or err.startswith("cancelled") or "cancel" in err:
+                    cancelled_n += 1
+                    errors.append(
+                        f"#{idx}: cancelled ({r.get('error') or r.get('status') or 'cancelled'})"
+                    )
+                else:
+                    fail_n += 1
+                    errors.append(
+                        f"#{idx}: {r.get('error') or r.get('status') or 'failed'}"
+                    )
             with _lock:
                 b = _batches.get(bid)
                 if b is not None:
                     b["updated_at"] = _now()
                     # Don't clobber explicit stop marker.
                     if not b.get("cancel_requested"):
-                        b["status"] = "running"
+                        b["status"] = "paused" if b.get("pause_requested") else "running"
                     b["finished"] = finished
                     b["ok_count"] = ok_n
                     b["fail_count"] = fail_n
+                    b["cancelled_count"] = cancelled_n
                     b["spawned"] = len(b.get("session_ids") or [])
                     b["spawn_errors"] = errors[-20:]
                     b["runner_alive"] = True
                     b["inflight"] = len(in_flight)
-                    b["message"] = (
-                        f"running {finished}/{target_total} done "
-                        f"(ok={ok_n} fail={fail_n}, threads={workers}, "
-                        f"inflight={len(in_flight)})"
-                    )
+                    if b.get("pause_requested"):
+                        b["message"] = (
+                            f"queue paused at {finished}/{target_total}; "
+                            f"inflight={len(in_flight)}"
+                        )
+                    elif b.get("cancel_requested"):
+                        b["message"] = (
+                            f"stopping {finished}/{target_total} "
+                            f"(ok={ok_n} fail={fail_n} cancelled={cancelled_n}, "
+                            f"inflight={len(in_flight)})"
+                        )
+                    else:
+                        b["message"] = (
+                            f"running {finished}/{target_total} done "
+                            f"(ok={ok_n} fail={fail_n}, threads={workers}, "
+                            f"inflight={len(in_flight)})"
+                        )
                     _mirror_reg_batch(bid, dict(b))
 
         try:
@@ -2048,6 +2246,7 @@ def _spawn_batch_runner(
                         next_i <= remaining
                         and len(in_flight) < max_inflight
                         and not _batch_cancel_requested()
+                        and not _batch_pause_requested()
                     ):
                         fut = pool.submit(_job, next_i)
                         in_flight[fut] = next_i
@@ -2058,15 +2257,28 @@ def _spawn_batch_runner(
                                 bb["inflight"] = len(in_flight)
                                 bb["updated_at"] = _now()
                                 if not bb.get("cancel_requested"):
-                                    bb["status"] = "running"
-                                bb["message"] = (
-                                    f"running {finished}/{target_total} done "
-                                    f"(ok={ok_n} fail={fail_n}, threads={workers}, "
-                                    f"inflight={len(in_flight)})"
-                                )
+                                    bb["status"] = (
+                                        "paused" if bb.get("pause_requested") else "running"
+                                    )
+                                if bb.get("pause_requested"):
+                                    bb["message"] = (
+                                        f"queue paused at {finished}/{target_total}; "
+                                        f"inflight={len(in_flight)}"
+                                    )
+                                else:
+                                    bb["message"] = (
+                                        f"running {finished}/{target_total} done "
+                                        f"(ok={ok_n} fail={fail_n}, threads={workers}, "
+                                        f"inflight={len(in_flight)})"
+                                    )
                                 _mirror_reg_batch(bid, dict(bb))
 
                     if not in_flight:
+                        if _batch_pause_requested() and not _batch_cancel_requested():
+                            # Keep the runner and its Redis lock alive. Resume only
+                            # clears the durable flag; this loop then feeds workers.
+                            time.sleep(0.25)
+                            continue
                         break
 
                     done, _pending = wait(
@@ -2119,11 +2331,18 @@ def _spawn_batch_runner(
                         "cancelled",
                         "stopped",
                     )
-                    if cancelled and finished < target_total:
-                        b["status"] = "cancelled"
+                    b["cancelled_count"] = cancelled_n
+                    b["ok_count"] = ok_n
+                    b["fail_count"] = fail_n
+                    if cancelled and (finished < target_total or cancelled_n > 0):
+                        if ok_n > 0 or fail_n > 0:
+                            b["status"] = "partial" if ok_n > 0 else "cancelled"
+                        else:
+                            b["status"] = "cancelled"
                         b["message"] = (
                             f"stopped {finished}/{target_total} "
-                            f"(ok={ok_n} fail={fail_n}, threads={workers})"
+                            f"(ok={ok_n} fail={fail_n} cancelled={cancelled_n}, "
+                            f"threads={workers})"
                         )
                     elif fail_n and not ok_n:
                         b["status"] = "error"
@@ -2547,6 +2766,7 @@ def _run_registration(
                 f"http={getattr(send_res, 'http_status', None)} "
                 f"grpc={getattr(send_res, 'grpc_status', None)}"
             )
+        _ensure_email_code_dispatched(send_res, email, receiver)
 
         update("waiting_email", "waiting for xAI verification code")
         # Poll mailbox with cancel-aware receiver so stop lands in ~0.25–1s.
@@ -3107,116 +3327,31 @@ def _run_registration(
                     "total": len(imported_ids),
                 }
                 print(f"[grok-build-auth] WARN: CLIProxyAPI auto-push failed: {e}")
-        # Auto probe newly imported accounts so they are validated in the pool.
-        # Release global admission BEFORE the settle sleep so bulk jobs don't
-        # hold scarce inflight slots for REGISTER_PROBE_DELAY_SEC after success.
+        # Mark registration complete before delayed health probing. The previous
+        # inline sleep held a batch worker for 30s per success and cut throughput.
         if admission_flag is not None:
             _release_reg_admission_once(admission_flag)
-        probe_summaries: list[dict[str, Any]] = []
-        if imported_ids:
-            delay = max(0.0, float(REGISTER_PROBE_DELAY_SEC or 0.0))
-            if delay > 0:
-                update(
-                    "probing",
-                    f"imported {len(imported_ids)} account(s); wait {int(delay)}s "
-                    f"before probe [{ADAPTER_BUILD}]",
-                    imported_account_ids=imported_ids,
-                    imported_accounts=imported_accounts,
-                    probe_delay_sec=delay,
-                )
-                # Heartbeat during settle wait so multi-worker reclaim does not
-                # treat a healthy post-import session as an orphan.
-                deadline = time.time() + delay
-                while True:
-                    remaining_wait = deadline - time.time()
-                    if remaining_wait <= 0:
-                        break
-                    time.sleep(min(10.0, remaining_wait))
-                    left = max(0.0, deadline - time.time())
-                    if left <= 0:
-                        break
-                    update(
-                        "probing",
-                        f"imported {len(imported_ids)} account(s); wait "
-                        f"{int(left)}s before probe [{ADAPTER_BUILD}]",
-                        imported_account_ids=imported_ids,
-                        imported_accounts=imported_accounts,
-                        probe_delay_sec=delay,
-                    )
-            update(
-                "probing",
-                f"imported {len(imported_ids)} account(s); probing pool health "
-                f"(delay={int(delay)}s) [{ADAPTER_BUILD}]",
-                imported_account_ids=imported_ids,
-                imported_accounts=imported_accounts,
-                probe_delay_sec=delay,
-            )
-            try:
-                import grok2api.pool.model_health as model_health
-
-                for aid in imported_ids:
-                    try:
-                        pr = model_health.probe_single_account(
-                            aid, None, auto_disable=True, source="register"
-                        )
-                        detail = pr.get("result") if isinstance(pr, dict) else None
-                        if not isinstance(detail, dict):
-                            detail = pr if isinstance(pr, dict) else {}
-                        err_text = (
-                            detail.get("error")
-                            or detail.get("message")
-                            or (pr.get("error") if isinstance(pr, dict) else None)
-                            or ""
-                        )
-                        latency = (
-                            detail.get("latency_ms")
-                            or detail.get("elapsed_ms")
-                            or detail.get("duration_ms")
-                        )
-                        probe_summaries.append(
-                            {
-                                "account_id": aid,
-                                "ok": bool(pr.get("ok") if isinstance(pr, dict) else False),
-                                "model": detail.get("model")
-                                or (pr.get("model") if isinstance(pr, dict) else None),
-                                "error": (str(err_text)[:180] if err_text else None),
-                                "latency_ms": latency,
-                            }
-                        )
-                    except Exception as pe:  # noqa: BLE001
-                        probe_summaries.append(
-                            {
-                                "account_id": aid,
-                                "ok": False,
-                                "error": str(pe)[:180],
-                            }
-                        )
-            except Exception as pe:  # noqa: BLE001
-                probe_summaries.append(
-                    {
-                        "account_id": None,
-                        "ok": False,
-                        "error": f"probe module error: {pe}"[:180],
-                    }
-                )
-        sess["probe"] = {
-            "count": len(probe_summaries),
-            "ok": sum(1 for p in probe_summaries if p.get("ok")),
-            "fail": sum(1 for p in probe_summaries if not p.get("ok")),
-            "results": probe_summaries,
+        delay = max(0.0, float(REGISTER_PROBE_DELAY_SEC or 0.0))
+        probe = {
+            "scheduled": bool(imported_ids),
+            "delay_sec": delay,
+            "count": 0,
+            "ok": 0,
+            "fail": 0,
+            "results": [],
         }
-        ok_n = int(sess["probe"]["ok"])
-        fail_n = int(sess["probe"]["fail"])
         update(
             "imported",
             f"imported via sso_to_auth_json "
             f"({len(imported_ids) or len(imported_rows)} account(s)); "
-            f"probe ok={ok_n} fail={fail_n} "
+            f"probe scheduled in {int(delay)}s "
             f"[{ADAPTER_BUILD}]",
             imported_account_ids=imported_ids,
             imported_accounts=imported_accounts,
-            probe=sess.get("probe"),
+            probe=probe,
         )
+        if imported_ids:
+            _schedule_post_import_probe(sid, imported_ids, imported_accounts, delay)
         return
     except _RegCancelled as exc:
         with _lock:
@@ -3523,6 +3658,36 @@ def resume_registration_batch(
             "batch_id": bid,
         }
 
+    # A live paused runner does not need reclaim/spawn. Clearing the durable
+    # flag wakes its queue loop and preserves exact counters/session ordering.
+    paused = bool(batch.get("pause_requested")) or st == "paused"
+    if paused:
+        with _lock:
+            b = _batches.get(bid) or dict(batch)
+            b["pause_requested"] = False
+            b["cancel_requested"] = False
+            b["status"] = "running"
+            b["updated_at"] = _now()
+            b["message"] = "queue resume requested"
+            _batches[bid] = b
+            local_alive = bool(_active_batch_runners.get(bid))
+            _mirror_reg_batch(bid, dict(b))
+        if local_alive:
+            count = int(b.get("count") or 0)
+            finished = int(b.get("finished") or 0)
+            return {
+                "ok": True,
+                "batch_id": bid,
+                "status": "running",
+                "remaining": max(0, count - finished),
+                "resumed_in_place": True,
+                "message": "queue resumed",
+            }
+        # Service restart: preserve the cleared pause flag, then use the normal
+        # reclaim path below to create a replacement runner.
+        batch = dict(b)
+        st = "running"
+
     # Drop dead runner lock if our process does not own it (TTL may still hold).
     if force and _reg_redis():
         try:
@@ -3620,6 +3785,7 @@ def resume_registration_batch(
     with _lock:
         b = _batches.get(bid) or dict(batch)
         b["cancel_requested"] = False
+        b["pause_requested"] = False
         if str(b.get("status") or "").lower() in {"stopping", "cancelled", "stopped", "error"}:
             b["status"] = "running"
         b["updated_at"] = _now()
@@ -3714,6 +3880,9 @@ def reclaim_orphaned_registration_batches(
         if not bid:
             continue
         st = str(b.get("status") or "").strip().lower()
+        if st == "paused" or b.get("pause_requested"):
+            skipped.append({"batch_id": bid, "reason": "paused", "status": st})
+            continue
         if st not in {"running", "starting", "stopping", "partial"} and not (
             st == "error" and int(b.get("finished") or 0) < int(b.get("count") or 0)
         ):
@@ -3926,15 +4095,33 @@ def stop_registration_session(session_id: str) -> dict[str, Any]:
             "already_terminal": True,
             "message": sess.get("message") or st,
         }
+    # Soft/pre-worker states can be terminated immediately. In-flight network
+    # stages stay cooperative ("stopping") so the worker can release locks/resources.
+    soft_terminal = {
+        "pending",
+        "queued",
+        "starting",
+        "started",
+        "waiting_solver",
+    }
     with _lock:
         cur = _sessions.get(sid) or dict(sess)
         cur["cancel_requested"] = True
-        cur["status"] = "stopping"
-        cur["message"] = "stop requested; waiting for worker to exit"
         cur["updated_at"] = _now()
+        if st in soft_terminal:
+            cur["status"] = "cancelled"
+            cur["error"] = "cancelled"
+            cur["message"] = "cancelled by user before/during queue"
+            cur.pop("_receiver", None)
+            immediate = True
+        else:
+            cur["status"] = "stopping"
+            cur["message"] = "stop requested; waiting for worker to exit"
+            immediate = False
         _sessions[sid] = cur
         _mirror_reg_sess(sid, cur)
         out = _compact_session(cur)
+    out["immediate"] = immediate
     return {"ok": True, "id": sid, **out}
 
 
@@ -3952,6 +4139,7 @@ def stop_registration_batch(batch_id: str) -> dict[str, Any]:
     with _lock:
         b = _batches.get(bid) or dict(batch)
         b["cancel_requested"] = True
+        b["pause_requested"] = False
         if str(b.get("status") or "").lower() not in (
             "done",
             "partial",
@@ -3982,6 +4170,7 @@ def stop_registration_batch(batch_id: str) -> dict[str, Any]:
     with _lock:
         b = _batches.get(bid) or dict(batch)
         b["cancel_requested"] = True
+        b["pause_requested"] = False
         if str(b.get("status") or "").lower() not in (
             "done",
             "partial",
@@ -4005,6 +4194,53 @@ def stop_registration_batch(batch_id: str) -> dict[str, Any]:
         "already_terminal": already,
         "missing": missing,
         "message": out.get("message") or "stop requested",
+        "batch": out,
+    }
+
+
+def pause_registration_batch(batch_id: str) -> dict[str, Any]:
+    """Pause queue admission while allowing already-running sessions to drain."""
+    bid = str(batch_id or "").strip()
+    if not bid:
+        return {"ok": False, "error": "missing batch id"}
+    batch = _load_reg_batch(bid)
+    if not batch:
+        return {"ok": False, "error": "registration batch not found"}
+    st = str(batch.get("status") or "").strip().lower()
+    if st in {"done", "partial", "error", "cancelled", "stopped", "failed"}:
+        return {
+            "ok": False,
+            "error": f"batch already terminal ({st})",
+            "batch_id": bid,
+            "status": st,
+        }
+    if batch.get("cancel_requested") or st == "stopping":
+        return {
+            "ok": False,
+            "error": "batch is stopping and cannot be paused",
+            "batch_id": bid,
+            "status": st,
+        }
+    with _lock:
+        b = _batches.get(bid) or dict(batch)
+        b["pause_requested"] = True
+        b["status"] = "paused"
+        b["updated_at"] = _now()
+        b["message"] = (
+            f"queue paused at {int(b.get('finished') or 0)}/"
+            f"{int(b.get('count') or 0)}; inflight={int(b.get('inflight') or 0)}"
+        )
+        _batches[bid] = b
+        _mirror_reg_batch(bid, dict(b))
+        out = dict(b)
+    return {
+        "ok": True,
+        "batch_id": bid,
+        "status": "paused",
+        "remaining": max(
+            0, int(out.get("count") or 0) - int(out.get("finished") or 0)
+        ),
+        "message": out["message"],
         "batch": out,
     }
 
@@ -4293,9 +4529,11 @@ def _batch_stats(
     elif running:
         status = "running"
 
-    # Honour explicit cooperative stop marker on the batch itself.
+    # Honour explicit durable queue controls on the batch itself.
     if isinstance(batch, dict):
         bst = str(batch.get("status") or "").lower()
+        if bool(batch.get("pause_requested")) or bst == "paused":
+            status = "paused"
         if bst in ("stopping", "cancelled", "stopped") and running == 0:
             if status == "running":
                 status = "cancelled" if cancelled or bst != "stopping" else "stopped"
@@ -4338,14 +4576,18 @@ def get_registration_batch(batch_id: str) -> dict[str, Any] | None:
     out = {**b, **stats, "sessions": sessions}
     # Surface effective status for older UIs that only read `status`.
     if stats.get("batch_status"):
-        # Don't clobber an explicit cooperative "stopping" marker while workers live.
-        if str(b.get("status") or "").lower() != "stopping" or stats.get("running", 0) == 0:
+        # Don't clobber explicit cooperative control markers while the runner lives.
+        stored_status = str(b.get("status") or "").lower()
+        if stored_status not in {"stopping", "paused"} or stats.get("running", 0) == 0:
             if stats.get("running", 0) == 0 or str(b.get("status") or "").lower() in (
                 "",
                 "running",
                 "starting",
             ):
                 out["status"] = stats["batch_status"]
+        if bool(b.get("pause_requested")) or stored_status == "paused":
+            out["status"] = "paused"
+            out["batch_status"] = "paused"
     return out
 
 

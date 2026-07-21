@@ -30,6 +30,7 @@ window.G2A = window.G2A || {};
   let regPollTimer = null;
   let regFinishedNotified = false;
   let regStopping = false;
+  let regPaused = false;
   let regPollInFlight = false;
   let regPollPending = false;
   let regLastLogText = "";
@@ -98,9 +99,15 @@ window.G2A = window.G2A || {};
   function on(id, ev, fn) {
     const el = $(id);
     if (!el) return false;
+    const type = String(ev || "").replace(/^on/, "") || "click";
     try {
-      // Prefer property handlers for easy rebind after soft-nav content swaps.
-      el[ev] = fn;
+      const key = "_g2a_on_" + type;
+      if (el[key]) {
+        try { el.removeEventListener(type, el[key]); } catch (_) {}
+      }
+      el[key] = function (e) { return fn.call(this, e); };
+      el.addEventListener(type, el[key]);
+      try { el["on" + type] = el[key]; } catch (_) {}
       return true;
     } catch (_) {
       return false;
@@ -197,7 +204,9 @@ function renderStoreConn(hostId) {
 const PAGE_META = {
   overview: { title: "概览", sub: "服务状态、账号池与 Token 健康度一览" },
   keys: { title: "API Keys", sub: "创建、复制、停用客户端访问密钥" },
-  accounts: { title: "账号 / 轮询", sub: "Grok 账号、设备码登录、额度与导入导出" },
+  accounts: { title: "账号池", sub: "Grok 账号、设备码登录、额度与批量运维" },
+  register: { title: "协议注册", sub: "临时邮箱 + 过盾自动建号并导入账号池" },
+  import: { title: "导入导出", sub: "SSO Cookie、JSON 凭证导入与导出" },
   usage: { title: "用量", sub: "Token 消耗与请求使用情况（今日 / 近 N 天 / 累计）" },
   logs: { title: "任务日志", sub: "查询后台任务结果（协议注册、SSO 导入、测活、Token 续期等）" },
   models: { title: "模型", sub: "上游模型目录（入库）与探测结果" },
@@ -222,7 +231,18 @@ function showMain() {
   startAutoUiRefresh();
 }
 
-const PAGE_HREF = { overview: "/admin", keys: "/admin/keys", accounts: "/admin/accounts", usage: "/admin/usage", logs: "/admin/logs", models: "/admin/models", settings: "/admin/settings", guide: "/admin/guide" };
+const PAGE_HREF = {
+  overview: "/admin",
+  keys: "/admin/keys",
+  accounts: "/admin/accounts",
+  register: "/admin/register",
+  import: "/admin/import",
+  usage: "/admin/usage",
+  logs: "/admin/logs",
+  models: "/admin/models",
+  settings: "/admin/settings",
+  guide: "/admin/guide",
+};
 let _softNavToken = 0;
 let _softNavBusy = false;
 let _softNavBusySince = 0;
@@ -231,6 +251,8 @@ function pageFromPath(pathname) {
   const p = (pathname || location.pathname || "").replace(/\/$/, "") || "/admin";
   if (p.endsWith("/keys")) return "keys";
   if (p.endsWith("/accounts")) return "accounts";
+  if (p.endsWith("/register")) return "register";
+  if (p.endsWith("/import")) return "import";
   if (p.endsWith("/usage")) return "usage";
   if (p.endsWith("/logs")) return "logs";
   if (p.endsWith("/models")) return "models";
@@ -289,9 +311,9 @@ async function softNavigate(name, opts) {
   // Theme-aware paint lock (avoid forcing pure black in light mode).
   try {
     const theme = document.documentElement.getAttribute("data-theme") || "dark";
-    document.documentElement.style.background = theme === "light" ? "#f5f7fb" : "#0a0a0f";
+    document.documentElement.style.background = theme === "light" ? "#f4f6f9" : "#0b0f14";
   } catch (_) {
-    document.documentElement.style.background = "#0a0a0f";
+    document.documentElement.style.background = "#0b0f14";
   }
   // Hard timeout: never leave the UI dimmed/black if fetch hangs.
   const busyTimer = setTimeout(() => {
@@ -299,7 +321,7 @@ async function softNavigate(name, opts) {
       try { clearSoftNavBusy("timeout"); } catch (_) {}
       try { toast("页面切换超时，已恢复界面", false); } catch (_) {}
     }
-  }, 10000);
+  }, 4500);
   try {
     const res = await fetch(href, {
       credentials: "same-origin",
@@ -350,23 +372,38 @@ async function softNavigate(name, opts) {
       try { if (uiRefreshTimer) { clearInterval(uiRefreshTimer); uiRefreshTimer = null; } } catch (_) {}
     }
     if (page === "settings") {
-      try { await loadSystemSettings(); } catch (e) { console.warn("loadSystemSettings", e); }
+      // Non-blocking: settings form can hydrate after shell paint.
+      Promise.resolve().then(() => loadSystemSettings()).catch((e) => console.warn("loadSystemSettings", e));
     }
-    if (page === "accounts") {
-      try { await loadRegConfig(false); } catch (e) { console.warn("loadRegConfig", e); }
-      try {
-        await restoreActiveRegistration({ force: !hasTrackedRegTask(), toastIfEmpty: false });
-      } catch (e) {
-        console.warn("restoreActiveRegistration", e);
+    // Registration restore is expensive (polls jobs). NEVER block accounts page paint on it.
+    if (page === "register") {
+      Promise.resolve()
+        .then(async () => {
+          try { await loadRegConfig(false); } catch (e) { console.warn("loadRegConfig", e); }
+          try { await restoreActiveRegistration({ force: !hasTrackedRegTask(), toastIfEmpty: false }); } catch (e) { console.warn("restoreActiveRegistration", e); }
+        })
+        .catch(() => {});
+    } else if (page === "accounts") {
+      // Optional background restore only if a tracked reg task exists.
+      if (typeof hasTrackedRegTask === "function" && hasTrackedRegTask()) {
+        Promise.resolve()
+          .then(() => restoreActiveRegistration({ force: false, toastIfEmpty: false }))
+          .catch(() => {});
       }
     }
-    // Page-specific renders after content swap
+    // Page-specific renders after content swap — all non-blocking.
     try {
-      if (page === "accounts" && typeof renderAccounts === "function") renderAccounts();
-      if (page === "keys" && typeof renderKeys === "function") renderKeys();
-      if (page === "logs" && typeof loadAdminLogs === "function") loadAdminLogs({ reset: false });
-      if (page === "usage" && typeof loadUsage === "function") loadUsage();
-      // models: already kicked off loadModels above; keep a second best-effort call
+      if (page === "accounts") {
+        // Paint pool strip from cached /status immediately, then fetch page rows.
+        try {
+          const pool = (statusCache && statusCache.pool) || (dashCache && dashCache.pool) || {};
+          updateAccountsPoolStrip(pool, (statusCache && statusCache.account_mode) || (dashCache && dashCache.account_mode) || "");
+        } catch (_) {}
+        if (typeof renderAccounts === "function") Promise.resolve(renderAccounts()).catch(() => {});
+      }
+      if (page === "keys" && typeof renderKeys === "function") Promise.resolve(renderKeys()).catch(() => {});
+      if (page === "logs" && typeof loadAdminLogs === "function") Promise.resolve(loadAdminLogs({ reset: false })).catch(() => {});
+      if (page === "usage" && typeof loadUsage === "function") Promise.resolve(loadUsage()).catch(() => {});
       if (page === "models" && typeof loadModels === "function") {
         Promise.resolve(loadModels()).catch(() => {});
       } else if (page === "models" && typeof renderModels === "function") {
@@ -374,6 +411,13 @@ async function softNavigate(name, opts) {
       }
       if (page === "guide" && typeof renderGuide === "function") renderGuide();
       if (page === "overview" && typeof renderStats === "function") renderStats();
+      if (page === "register") {
+        try { syncRegCaptchaProviderUI(); } catch (_) {}
+        try { syncRegMailProviderUI(); } catch (_) {}
+      }
+      if (page === "import") {
+        try { if (typeof bindImportPage === "function") bindImportPage(); } catch (_) {}
+      }
     } catch (e) {
       console.warn("soft nav render", e);
     }
@@ -446,13 +490,18 @@ function rebindPageControls() {
   // Full page refresh loses in-memory ids — restore from backend when missing.
   try {
     const page = document.body.dataset.page || pageFromPath(location.pathname) || "";
-    if (page === "accounts") {
+    if (page === "accounts" || page === "register") {
       // Soft-nav keeps JS heap, but hard-refresh recovery may land here first.
       if (!hasTrackedRegTask()) applyRegTrack(loadRegTrack());
       if (hasTrackedRegTask()) {
         showPanel("reg-session-box");
-        // Never re-poll a finished card (avoids completion-toast spam).
-        if (!regFinishedNotified) startRegPolling({ immediate: true });
+        // Reconnect through the durable backend snapshot first. Starting a blind
+        // poll here made a hard refresh look disconnected when the worker moved.
+        if (!regFinishedNotified) {
+          Promise.resolve()
+            .then(() => restoreTrackedRegistration({ toastIfEmpty: false }))
+            .catch(() => restoreActiveRegistration({ force: true, toastIfEmpty: false }));
+        }
       } else {
         restoreActiveRegistration({ force: true, toastIfEmpty: false }).catch(() => {});
       }
@@ -753,6 +802,8 @@ on("btn-export-sso", "onclick", () => exportRegistrationSso());
   });
   if ($("btn-stop-reg")) on("btn-stop-reg", "onclick", () => { stopRegistration().catch(() => {}); });
   if ($("btn-stop-reg-inline")) on("btn-stop-reg-inline", "onclick", () => { stopRegistration().catch(() => {}); });
+  if ($("btn-pause-reg")) on("btn-pause-reg", "onclick", () => { toggleRegistrationPause().catch(() => {}); });
+  if ($("btn-pause-reg-inline")) on("btn-pause-reg-inline", "onclick", () => { toggleRegistrationPause().catch(() => {}); });
   if ($("btn-refresh-reg-inline")) on("btn-refresh-reg-inline", "onclick", () => {
     refreshRegistrationProgress({ toastIfEmpty: true }).catch(() => {});
   });
@@ -785,6 +836,23 @@ on("btn-export-sso", "onclick", () => exportRegistrationSso());
   });
 
   // Delegated table actions (survive soft-nav swaps)
+  if ($("keys-cards") && !$("keys-cards")._g2aBound) {
+    $("keys-cards")._g2aBound = true;
+    $("keys-cards").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-act]");
+      if (!btn) return;
+      const tbody = $("keys-tbody");
+      if (!tbody) return;
+      const proxy = document.createElement("button");
+      proxy.dataset.act = btn.dataset.act;
+      proxy.dataset.id = btn.dataset.id;
+      if (btn.dataset.on != null) proxy.dataset.on = btn.dataset.on;
+      proxy.style.display = "none";
+      tbody.appendChild(proxy);
+      proxy.click();
+      proxy.remove();
+    });
+  }
   if ($("keys-tbody") && !$("keys-tbody")._g2aBound) {
     $("keys-tbody")._g2aBound = true;
     $("keys-tbody").addEventListener("click", async (e) => {
@@ -830,6 +898,8 @@ on("btn-export-sso", "onclick", () => exportRegistrationSso());
         const id = chk.dataset.id;
         if (!id) return;
         if (chk.checked) selectedAccountIds.add(id); else selectedAccountIds.delete(id);
+        const card = document.querySelector(`article.g2a-acc-card[data-acc-id="${CSS.escape(String(id))}"]`);
+        if (card) card.classList.toggle("is-selected", !!chk.checked);
         updateAccountSelectionInfo(accountsTotal || 0, document.querySelectorAll(".acc-check-one").length);
         return;
       }
@@ -882,10 +952,12 @@ on("btn-export-sso", "onclick", () => exportRegistrationSso());
             selectedAccountIds.delete(id);
             accountsList = (accountsList || []).filter((a) => a.id !== id);
             accountsTotal = Math.max(0, (accountsTotal || 1) - 1);
-            const row = document.querySelector(`tr[data-acc-id="${CSS.escape(String(id))}"]`);
-            if (row) row.remove();
+            document.querySelectorAll(
+              `tr[data-acc-id="${CSS.escape(String(id))}"], article.g2a-acc-card[data-acc-id="${CSS.escape(String(id))}"]`
+            ).forEach((n) => n.remove());
             if ($("acc-page-info")) {
-              $("acc-page-info").textContent = `${accountsPage} / ${Math.max(1, accountsTotalPages || 1)} (本页 ${document.querySelectorAll("#accounts-tbody tr[data-acc-id]").length} / 共 ${accountsTotal || 0} 个)`;
+              const n = document.querySelectorAll("[data-acc-id]").length;
+              $("acc-page-info").textContent = `${accountsPage} / ${Math.max(1, accountsTotalPages || 1)} (本页 ${n} / 共 ${accountsTotal || 0} 个)`;
             }
             toast("已移除");
           } finally {
@@ -893,7 +965,105 @@ on("btn-export-sso", "onclick", () => exportRegistrationSso());
           }
           return;
         }
-      } catch (err) { toast(err.message, false); }
+      } catch (err) {
+        toast((err && err.message) || String(err), false);
+        setRowBusy(id, false);
+      }
+    });
+  }
+
+  // Card grid shares the same action handlers as the table.
+  if ($("accounts-cards") && !$("accounts-cards")._g2aBound) {
+    $("accounts-cards")._g2aBound = true;
+    $("accounts-cards").addEventListener("click", async (e) => {
+      const chk = e.target.closest(".acc-check-one");
+      if (chk) {
+        const id = chk.dataset.id;
+        if (!id) return;
+        if (chk.checked) selectedAccountIds.add(id); else selectedAccountIds.delete(id);
+        const card = chk.closest("article.g2a-acc-card");
+        if (card) card.classList.toggle("is-selected", !!chk.checked);
+        updateAccountSelectionInfo(accountsTotal || 0, document.querySelectorAll(".acc-check-one").length);
+        return;
+      }
+      const btn = e.target.closest("button[data-act]");
+      if (!btn) return;
+      // Reuse table path by temporarily cloning click onto a proxy button under tbody is messy;
+      // call the same action branch via a tiny helper.
+      const id = btn.dataset.id;
+      const act = btn.dataset.act;
+      try {
+        if (act === "renew-one") { await renewAccounts([id], { confirmMany: false }); return; }
+        if (act === "probe-one") { await runAccountProbe(id); return; }
+        if (act === "quota-one") {
+          setRowBusy(id, true, "查询中");
+          try {
+            const q = await api("/accounts/" + encodeURIComponent(id) + "/quota");
+            quotaCache[id] = q;
+            if (q.auto_disabled) toast("该账号额度已耗尽，已移出轮询", false);
+            else if (q.ok) toast((q.display && q.display.summary) || "额度已更新");
+            else toast(q.error || "额度查询失败", false);
+            upsertAccountInList({
+              id,
+              _pool: {
+                last_quota: q,
+                disabled_for_quota: !!q.auto_disabled || !!q.exhausted,
+                disabled_reason: q.auto_disabled ? (q.error || "额度耗尽") : undefined,
+              },
+            });
+            refreshOneAccountLocal(id);
+          } finally {
+            setRowBusy(id, false);
+          }
+          return;
+        }
+        if (act === "toggle-acc") {
+          setRowBusy(id, true, "处理中");
+          try {
+            const en = btn.dataset.on === "1";
+            await api("/accounts/" + encodeURIComponent(id) + "/enabled", { method: "PATCH", body: JSON.stringify({ enabled: en }) });
+            toast(en ? "已启用" : "已禁用");
+            upsertAccountInList({ id, _pool: { enabled: en, disabled_for_quota: en ? false : undefined, consecutive_fails: en ? 0 : undefined, in_cooldown: en ? false : undefined } });
+            refreshOneAccountLocal(id);
+          } finally {
+            setRowBusy(id, false);
+          }
+          return;
+        }
+        if (act === "rm-acc") {
+          if (!confirm("确定移除此账号？将从数据库与本地镜像同步删除。")) return;
+          setRowBusy(id, true, "移除中");
+          try {
+            await api("/accounts/" + encodeURIComponent(id), { method: "DELETE" });
+            selectedAccountIds.delete(id);
+            accountsList = (accountsList || []).filter((a) => a.id !== id);
+            accountsTotal = Math.max(0, (accountsTotal || 1) - 1);
+            document.querySelectorAll(
+              `tr[data-acc-id="${CSS.escape(String(id))}"], article.g2a-acc-card[data-acc-id="${CSS.escape(String(id))}"]`
+            ).forEach((n) => n.remove());
+            toast("已移除");
+          } finally {
+            setRowBusy(id, false);
+          }
+        }
+      } catch (err) {
+        toast((err && err.message) || String(err), false);
+        setRowBusy(id, false);
+      }
+    });
+  }
+
+  // View toggle (cards / table)
+  if (!$("acc-view-cards") || !$("acc-view-cards")._g2aBound) {
+    ["acc-view-cards", "acc-view-table"].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      el._g2aBound = true;
+      el.addEventListener("click", () => {
+        const mode = el.dataset.accView || (id === "acc-view-table" ? "table" : "cards");
+        setAccountsViewMode(mode);
+        renderAccountsPage();
+      });
     });
   }
 }
@@ -905,9 +1075,12 @@ function switchTab(name) {
 function buildMobileNav() {
   const host = $("mobile-nav");
   if (!host) return;
-  const map = { overview: "/admin", keys: "/admin/keys", accounts: "/admin/accounts", models: "/admin/models", settings: "/admin/settings", guide: "/admin/guide" };
+  const map = PAGE_HREF;
   const active = document.body.dataset.page || "overview";
-  host.innerHTML = Object.keys(PAGE_META).map(k => `<a class="${k===active?"active is-active":""}" href="${map[k]}">${PAGE_META[k].title}</a>`).join("");
+  host.innerHTML = Object.keys(PAGE_META).map(k => {
+    const href = map[k] || "/admin";
+    return `<a class="${k===active?"active is-active":""}" href="${href}" data-page="${k}">${PAGE_META[k].title}</a>`;
+  }).join("");
 }
 
 
@@ -949,46 +1122,72 @@ async function bootstrap() {
         location.replace("/admin/login");
         return;
       }
+      // Immediate shell widgets from /status (no wait for page data).
+      try {
+        if (statusCache.pool && typeof normalizePoolStats === "function") {
+          const np = normalizePoolStats(statusCache.pool, (statusCache.accounts && statusCache.accounts.account_count) || statusCache.accounts_total || 0);
+          statusCache.pool = Object.assign({}, statusCache.pool, np);
+          dashCache = dashCache || {};
+          dashCache.pool = Object.assign({}, dashCache.pool || {}, np);
+        }
+        if (page === "overview") renderStats();
+        if (page === "accounts") {
+          updateAccountsPoolStrip(
+            (statusCache && statusCache.pool) || {},
+            statusCache.account_mode || ""
+          );
+        }
+      } catch (_) {}
     } catch (e) {
       console.warn("status failed", e);
       toast("无法连接服务: " + (e.message || e), false);
     }
 
+    try { rebindPageControls(); } catch(_){}
+
+    // Page data: parallel / non-blocking. Accounts must NOT wait for /dashboard.
     try {
-      await loadDashboard();
-      if (page === "settings") {
-        try { await loadSystemSettings(); } catch (es) { console.warn("settings load", es); }
+      if (page === "accounts") {
+        Promise.resolve(renderAccounts()).catch((e) => console.warn("accounts load", e));
+      } else if (page === "keys") {
+        Promise.resolve(renderKeys()).catch((e) => console.warn("keys load", e));
+      } else if (page === "models") {
+        Promise.resolve(typeof loadModels === "function" ? loadModels() : renderModels()).catch(() => {});
+      } else if (page === "logs") {
+        Promise.resolve(loadAdminLogs({ reset: false })).catch(() => {});
+      } else if (page === "usage") {
+        Promise.resolve(loadUsage()).catch(() => {});
+      } else if (page === "settings") {
+        Promise.resolve(loadSystemSettings()).catch((es) => console.warn("settings load", es));
+      } else if (page === "guide") {
+        try { renderGuide(); } catch (_) {}
+      } else if (page === "register") {
+        Promise.resolve()
+          .then(async () => {
+            try { await loadRegConfig(false); } catch (_) {}
+            try { await restoreActiveRegistration({ force: !hasTrackedRegTask(), toastIfEmpty: false }); } catch (_) {}
+          })
+          .catch(() => {});
+      } else {
+        // overview / others
+        Promise.resolve(loadDashboard()).catch((e1) => {
+          console.error(e1);
+          if (e1 && e1.status === 401 && !(e1.soft || (window.G2A && G2A.inAuthGrace && G2A.inAuthGrace()))) {
+            try { if (window.G2A && G2A.clearToken) G2A.clearToken(); } catch (_) {}
+            document.body.classList.remove("is-authed");
+            location.replace("/admin/login?next=" + encodeURIComponent(location.pathname + location.search));
+            toast("会话已失效，请重新登录", false);
+            return;
+          }
+          toast((e1 && e1.message) || "加载失败", false);
+          try { renderStats(); } catch (_) {}
+        });
       }
     } catch (e1) {
       console.error(e1);
-      if (e1 && e1.status === 401 && !(e1.soft || (window.G2A && G2A.inAuthGrace && G2A.inAuthGrace()))) {
-        try { if (window.G2A && G2A.clearToken) G2A.clearToken(); } catch (_) {}
-        document.body.classList.remove("is-authed");
-        location.replace("/admin/login?next=" + encodeURIComponent(location.pathname + location.search));
-        toast("会话已失效，请重新登录", false);
-        return;
-      }
-      toast(e1.message || "加载失败", false);
-      if (page === "accounts") renderAccounts();
-      if (page === "keys") renderKeys();
-      if (page === "models") {
-        try {
-          if (typeof loadModels === "function") loadModels();
-          else renderModels();
-        } catch (_) {}
-      }
-      if (page === "guide") { try { renderGuide(); } catch (_) {} }
-      if (page === "overview") { try { renderStats(); } catch (_) {} }
+      toast((e1 && e1.message) || "加载失败", false);
     }
-    try { rebindPageControls(); } catch(_){}
     if (page === "overview") startAutoUiRefresh();
-    if (page === "accounts") {
-      renderAccounts();
-      try {
-        restoreActiveRegistration({ force: !hasTrackedRegTask(), toastIfEmpty: false }).catch(() => {});
-      } catch (_) {}
-    }
-    if (page === "keys") renderKeys();
     on("btn-logout", "onclick", async () => {
       try { await api("/logout", { method: "POST", body: "{}" }); } catch (_) {}
       try { if (window.G2A && G2A.clearToken) G2A.clearToken(); else localStorage.removeItem(TOKEN_KEY); } catch (_) {}
@@ -1036,7 +1235,13 @@ async function refreshOverviewStatus({ force = true, render = true } = {}) {
       dashCache = dashCache || {};
       if (statusCache.token_maintainer) dashCache.token_maintainer = statusCache.token_maintainer;
       if (statusCache.model_health) dashCache.model_health = statusCache.model_health;
-      if (statusCache.pool) dashCache.pool = Object.assign({}, dashCache.pool || {}, statusCache.pool);
+      if (statusCache.pool) {
+        const np = (typeof normalizePoolStats === 'function')
+          ? normalizePoolStats(statusCache.pool, (statusCache.accounts && statusCache.accounts.account_count) || 0)
+          : statusCache.pool;
+        statusCache.pool = Object.assign({}, statusCache.pool, np);
+        dashCache.pool = Object.assign({}, dashCache.pool || {}, np);
+      }
       if (statusCache.settings) dashCache.settings = Object.assign({}, dashCache.settings || {}, statusCache.settings);
       if (statusCache.accounts) dashCache.accounts = Object.assign({}, dashCache.accounts || {}, statusCache.accounts);
     }
@@ -1068,7 +1273,13 @@ async function loadDashboard() {
         dashCache = dashCache || {};
         if (statusCache.token_maintainer) dashCache.token_maintainer = statusCache.token_maintainer;
         if (statusCache.model_health) dashCache.model_health = statusCache.model_health;
-        if (statusCache.pool) dashCache.pool = Object.assign({}, dashCache.pool || {}, statusCache.pool);
+        if (statusCache.pool) {
+        const np = (typeof normalizePoolStats === 'function')
+          ? normalizePoolStats(statusCache.pool, (statusCache.accounts && statusCache.accounts.account_count) || 0)
+          : statusCache.pool;
+        statusCache.pool = Object.assign({}, statusCache.pool, np);
+        dashCache.pool = Object.assign({}, dashCache.pool || {}, np);
+      }
         if (statusCache.settings) dashCache.settings = Object.assign({}, dashCache.settings || {}, statusCache.settings);
         if (statusCache.accounts) dashCache.accounts = Object.assign({}, dashCache.accounts || {}, statusCache.accounts);
       }
@@ -1101,7 +1312,8 @@ async function loadDashboard() {
   } else if (page === "keys") {
     await Promise.resolve(renderKeys());
   } else if (page === "accounts") {
-    await Promise.resolve(renderAccounts());
+    // Non-blocking: caller should not await a full pool page render.
+    Promise.resolve(renderAccounts()).catch((e) => console.warn("accounts render", e));
   } else if (page === "usage") {
     try { await loadUsage(); } catch (e) { console.warn(e); }
   } else if (page === "logs") {
@@ -1139,21 +1351,96 @@ function fmtNum(n) {
   return String(Math.round(v));
 }
 
+function clampPct(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(100, n));
+}
+
+function meterLevel(pct, { invert = false } = {}) {
+  const p = clampPct(pct);
+  if (invert) {
+    if (p >= 90) return "is-bad";
+    if (p >= 70) return "is-warn";
+    return "is-ok";
+  }
+  if (p >= 80) return "is-ok";
+  if (p >= 40) return "is-warn";
+  if (p > 0) return "is-bad";
+  return "is-muted";
+}
+
+function renderMeter(pct, { level, label, showPct = true, size = "" } = {}) {
+  const p = clampPct(pct);
+  const lvl = level || meterLevel(p);
+  const sizeCls = size ? (" g2a-meter-" + size) : "";
+  const head = (label || showPct)
+    ? `<div class="g2a-meter-head">${label ? `<span>${label}</span>` : "<span></span>"}${showPct ? `<span class="pct">${p.toFixed(p % 1 === 0 ? 0 : 1)}%</span>` : ""}</div>`
+    : "";
+  return `<div class="g2a-meter${sizeCls}">${head}<div class="g2a-meter-track" role="progressbar" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><div class="g2a-meter-fill ${lvl}" style="width:${p}%"></div></div></div>`;
+}
+
+function renderPoolHealth(pool, acc) {
+  const total = Math.max(0, Number(pool.total ?? acc.account_count ?? 0) || 0);
+  const live = Math.max(0, Number(pool.live ?? pool.enabled ?? acc.active_count ?? 0) || 0);
+  const cooldown = Math.max(0, Number(pool.in_cooldown ?? 0) || 0);
+  const expired = Math.max(0, Number(pool.expired ?? 0) || 0);
+  const blocked = Math.max(0, Number(pool.model_blocked ?? 0) || 0);
+  const quotaOff = Math.max(0, Number(pool.quota_disabled ?? 0) || 0);
+  const disabled = Math.max(0, Number(pool.disabled ?? 0) || 0);
+  const segs = [
+    { key: "live", n: live },
+    { key: "cooldown", n: cooldown },
+    { key: "expired", n: expired },
+    { key: "blocked", n: blocked },
+    { key: "quota", n: quotaOff },
+    { key: "disabled", n: disabled },
+  ];
+  const sum = segs.reduce((a, s) => a + s.n, 0) || total || 1;
+  const livePct = total > 0 ? (live / total) * 100 : 0;
+  const bars = segs.filter((s) => s.n > 0).map((s) => {
+    const w = Math.max(1.5, (s.n / sum) * 100);
+    return `<div class="g2a-stack-seg ${s.key}" style="width:${w}%" title="${s.key}: ${s.n}"></div>`;
+  }).join("");
+  return `
+    <div class="g2a-stack-bar" title="可轮询 ${live} / 总量 ${total}">${bars || '<div class="g2a-stack-seg disabled" style="width:100%"></div>'}</div>
+    <div class="g2a-legend">
+      <span class="g2a-legend-item"><span class="g2a-legend-dot live"></span>可轮询 ${live}</span>
+      <span class="g2a-legend-item"><span class="g2a-legend-dot cooldown"></span>冷却 ${cooldown}</span>
+      <span class="g2a-legend-item"><span class="g2a-legend-dot expired"></span>过期 ${expired}</span>
+      <span class="g2a-legend-item"><span class="g2a-legend-dot blocked"></span>封禁 ${blocked}</span>
+      <span class="g2a-legend-item"><span class="g2a-legend-dot quota"></span>额度 ${quotaOff}</span>
+      <span class="g2a-legend-item"><span class="g2a-legend-dot disabled"></span>禁用 ${disabled}</span>
+    </div>
+    ${renderMeter(livePct, { label: "池健康度", level: meterLevel(livePct) })}
+  `;
+}
+
 function renderStats() {
   const s = statusCache || {};
   const d = dashCache || {};
-  const pool = d.pool || s.pool || {};
-  const credOk = !(d.credentials && d.credentials.error) && (s.credentials_ok || (pool.live > 0));
+  const acc = d.accounts || s.accounts || {};
+  // Merge nested pool with flat health aliases so overview always has data
+  // even when only /health-style fields are present on status.
+  const pool = normalizePoolStats(
+    Object.assign({}, s, d, d.pool || s.pool || {}),
+    acc.account_count || s.account_count || s.accounts_total || 0
+  );
+  // credentials_ok / any non-expired token — not the same as rotatable pool.live
+  const credOk = !(d.credentials && d.credentials.error) && (
+    s.credentials_ok || (Number(acc.active_count || 0) > 0) || (pool.total > 0)
+  );
   const pill = $("status-pill");
-  if (credOk) {
-    pill.className = "g2a-tag ok";
-    pill.textContent = "● 已登录 " + (s.credentials_email || "") + " · " + (d.account_mode || s.account_mode || "");
-  } else {
-    pill.className = "g2a-tag bad";
-    pill.textContent = "● 未登录 / 凭证异常";
+  if (pill) {
+    if (credOk) {
+      pill.className = "g2a-tag ok";
+      pill.textContent = "已登录 " + (s.credentials_email || "") + " · " + (d.account_mode || s.account_mode || "");
+    } else {
+      pill.className = "g2a-tag bad";
+      pill.textContent = "未登录 / 凭证异常";
+    }
   }
   const keys = d.keys || s.keys || {};
-  const acc = d.accounts || s.accounts || {};
   const tm = d.token_maintainer || s.token_maintainer || {};
   const lastTm = tm.last || {};
   const rem = (tm.min_remaining_sec != null ? tm.min_remaining_sec : lastTm.min_remaining_sec);
@@ -1162,19 +1449,53 @@ function renderStats() {
     ? "—"
     : (Number(rem) < 0 ? ("已过期") : fmtRemaining(Date.now() / 1000 + Number(rem)));
   const lastRef = (lastTm.refresh && lastTm.refresh.refreshed != null) ? lastTm.refresh.refreshed : null;
-  $("stats-grid").innerHTML = `
-    <div class="stat"><div class="label">API Base</div><div class="value mono">${esc(d.api_base || s.api_base || "")}</div></div>
-    <div class="stat"><div class="label">CLI 版本</div><div class="value mono">${esc(d.cli_version || s.cli_version || "")}</div>
-      <div class="sub">上游 ${esc(d.upstream || s.upstream || "")}</div></div>
-    <div class="stat"><div class="label">账号池</div><div class="value">${pool.total ?? acc.account_count ?? 0} 总量 · ${pool.live ?? pool.enabled ?? acc.active_count ?? 0} 可轮询</div>
-      <div class="sub">模式 ${esc(d.account_mode || s.account_mode || "—")} · 冷却 ${pool.in_cooldown ?? 0} · 过期 ${pool.expired ?? 0} · 模型封禁 ${pool.model_blocked ?? 0} · 额度禁用 ${pool.quota_disabled ?? 0} · 禁用 ${pool.disabled ?? 0}</div></div>
-    <div class="stat"><div class="label">API Keys</div><div class="value">${keys.enabled ?? 0} 启用 / ${keys.total ?? 0}</div>
-      <div class="sub">请求累计 ${keys.total_requests ?? 0} · 鉴权 ${keys.auth_required ? "开启" : "关闭"}</div></div>
-    <div class="stat"><div class="label">今日用量</div><div class="value mono">${fmtNum((d.usage || s.usage || {}).today_tokens || 0)} token</div>
-      <div class="sub">请求 ${(d.usage || s.usage || {}).today_requests ?? 0} · 累计 ${(d.usage || s.usage || {}).total_tokens ?? 0} token</div></div>
-    <div class="stat"><div class="label">Token 自动续期</div><div class="value">${(tm.running || tm.cluster_running || tm.leader_running) ? "运行中" : (tm.enabled === false ? "已关闭" : (tm.enabled ? "已启用" : "未运行"))}</div>
-      <div class="sub">最短剩余 ${esc(remLabel)} · 下次 ${nextWait ?? "—"}s${lastRef != null ? ` · 上次刷新 ${lastRef}` : ""}${lastTm.at ? ` · ${fmtTime(lastTm.at)}` : ""}</div></div>
+  const liveN = pool.live;
+  const totalN = pool.total;
+  const livePct = totalN > 0 ? (liveN / totalN) * 100 : 0;
+  const poolTone = totalN <= 0 ? "warn" : (liveN <= 0 ? "bad" : ((pool.in_cooldown || 0) > 0 ? "warn" : "ok"));
+  const keysTotal = Number(keys.total ?? 0) || 0;
+  const keysOn = Number(keys.enabled ?? 0) || 0;
+  const keysPct = keysTotal > 0 ? (keysOn / keysTotal) * 100 : 0;
+  const tmRunning = !!(tm.running || tm.cluster_running || tm.leader_running);
+  const tmLabel = tmRunning ? "运行中" : (tm.enabled === false ? "已关闭" : (tm.enabled ? "已启用" : "未运行"));
+  const tmTone = tmRunning ? "ok" : (tm.enabled === false ? "warn" : "ok");
+  const grid = $("stats-grid");
+  if (!grid) return;
+  grid.innerHTML = `
+    <div class="stat">
+      <div class="label-row"><div class="label">API Base</div><span class="spark"></span></div>
+      <div class="value mono">${esc(d.api_base || s.api_base || "—")}</div>
+      <div class="sub">管理台 ${esc(typeof currentAdminUrl === "function" ? currentAdminUrl() : "")}</div>
+    </div>
+    <div class="stat">
+      <div class="label-row"><div class="label">CLI / 上游</div><span class="spark"></span></div>
+      <div class="value mono">${esc(d.cli_version || s.cli_version || "—")}</div>
+      <div class="sub">上游 ${esc(d.upstream || s.upstream || "—")}</div>
+    </div>
+    <div class="stat stat-wide">
+      <div class="label-row"><div class="label">账号池健康度</div><span class="spark ${poolTone}"></span></div>
+      <div class="value">${liveN} <span class="g2a-muted" style="font-size:13px;font-weight:500">/ ${totalN} 可轮询 · ${livePct.toFixed(0)}%</span></div>
+      ${renderPoolHealth(pool, acc)}
+      <div class="sub" style="margin-top:8px">模式 ${esc(d.account_mode || s.account_mode || "—")}</div>
+    </div>
+    <div class="stat">
+      <div class="label-row"><div class="label">API Keys</div><span class="spark ${keys.auth_required ? "ok" : "warn"}"></span></div>
+      <div class="value">${keysOn} <span class="g2a-muted" style="font-size:13px;font-weight:500">/ ${keysTotal} 启用</span></div>
+      ${renderMeter(keysPct, { label: "启用率", level: meterLevel(keysPct), size: "sm" })}
+      <div class="sub">请求累计 ${fmtNum(keys.total_requests ?? 0)} · 鉴权 ${keys.auth_required ? "开启" : "关闭"}</div>
+    </div>
+    <div class="stat">
+      <div class="label-row"><div class="label">今日用量</div><span class="spark"></span></div>
+      <div class="value mono">${fmtNum((d.usage || s.usage || {}).today_tokens || 0)}</div>
+      <div class="sub">token · 请求 ${(d.usage || s.usage || {}).today_requests ?? 0} · 累计 ${fmtNum((d.usage || s.usage || {}).total_tokens ?? 0)}</div>
+    </div>
+    <div class="stat">
+      <div class="label-row"><div class="label">Token 自动续期</div><span class="spark ${tmTone}"></span></div>
+      <div class="value">${tmLabel}</div>
+      <div class="sub">最短剩余 ${esc(remLabel)} · 下次 ${nextWait ?? "—"}s${lastRef != null ? ` · 上次刷新 ${lastRef}` : ""}${lastTm.at ? ` · ${fmtTime(lastTm.at)}` : ""}</div>
+    </div>
   `;
+  try { updateAccountsPoolStrip(pool, d.account_mode || s.account_mode || ""); } catch (_) {}
 }
 
 function renderMaintainer() {
@@ -1224,12 +1545,29 @@ function renderMaintainer() {
   ].filter(Boolean).join(" · ");
 }
 
+
+function updateLogsKpi(items) {
+  const list = Array.isArray(items) ? items : [];
+  let ok = 0, partial = 0, err = 0;
+  list.forEach((it) => {
+    const st = String(it.status || "").toLowerCase();
+    if (st === "done" || st === "success") ok += 1;
+    else if (st === "partial") partial += 1;
+    else if (st === "error" || st === "failed") err += 1;
+  });
+  if ($("logs-k-page")) $("logs-k-page").textContent = String(list.length);
+  if ($("logs-k-ok")) $("logs-k-ok").textContent = String(ok);
+  if ($("logs-k-partial")) $("logs-k-partial").textContent = String(partial);
+  if ($("logs-k-err")) $("logs-k-err").textContent = String(err);
+}
+
 function renderKeys() {
   const tbody = $("keys-tbody");
+  const cards = $("keys-cards");
   if (tbody) tbody.innerHTML = `<tr><td colspan="6" class="g2a-muted">加载 API Keys…</td></tr>`;
+  if (cards) cards.innerHTML = Array.from({length:3}).map(()=>'<div class="g2a-acc-skel" style="min-height:120px"></div>').join("");
   return api("/keys").then((data) => {
     const body = $("keys-tbody");
-    if (!body) return;
     const keys = data.keys || [];
     const src = data.store_source || data.store_backend || "";
     window.__g2aKeysStore = { source: src };
@@ -1240,29 +1578,63 @@ function renderKeys() {
     }
     keysCache = {};
     keys.forEach((k) => { keysCache[k.id] = k; });
+    const total = keys.length;
+    const on = keys.filter((k) => k.enabled).length;
+    const off = total - on;
+    const req = keys.reduce((a, k) => a + (Number(k.request_count) || 0), 0);
+    if ($("keys-k-total")) $("keys-k-total").textContent = String(total);
+    if ($("keys-k-on")) $("keys-k-on").textContent = String(on);
+    if ($("keys-k-off")) $("keys-k-off").textContent = String(off);
+    if ($("keys-k-req")) $("keys-k-req").textContent = fmtNum(req);
+    const meter = $("keys-enable-meter");
+    if (meter && typeof renderMeter === "function") {
+      const pct = total > 0 ? (on / total) * 100 : 0;
+      meter.innerHTML = renderMeter(pct, { label: "启用率", level: meterLevel(pct) });
+    }
     if (!keys.length) {
-      body.innerHTML = `<tr><td colspan="6" class="g2a-muted">暂无 Key。创建后客户端访问 /v1 将需要鉴权。</td></tr>`;
+      if (body) body.innerHTML = `<tr><td colspan="6" class="g2a-muted">暂无 Key。创建后客户端访问 /v1 将需要鉴权。</td></tr>`;
+      if (cards) cards.innerHTML = `<div class="g2a-empty"><div class="g2a-empty-title">还没有 API Key</div><div class="g2a-muted">先创建一个客户端密钥再接入。</div></div>`;
       return;
     }
-    body.innerHTML = keys.map((k) => {
-      const canCopy = !!(k.secret || k.key);
-      return `
-      <tr>
-        <td>${esc(k.name)}<div class="g2a-muted" style="font-size:0.75rem">${esc(k.note || "")}</div></td>
-        <td class="mono" title="${canCopy ? "点击复制完整 Key" : "缺少完整 Key，需重新生成"}">${esc(k.prefix)}…</td>
-        <td>${k.enabled ? '<span class="g2a-tag ok">启用</span>' : '<span class="g2a-tag bad">停用</span>'}</td>
-        <td>${k.request_count || 0}</td>
-        <td class="g2a-muted">${fmtTime(k.created_at)}</td>
-        <td class="g2a-actions">
-          <button class="g2a-btn g2a-btn-primary g2a-btn-sm" data-act="copy" data-id="${esc(k.id)}">${canCopy ? "复制" : "重建复制"}</button>
-          <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="toggle" data-id="${esc(k.id)}" data-on="${k.enabled ? 0 : 1}">${k.enabled ? "停用" : "启用"}</button>
-          <button class="g2a-btn g2a-btn-danger g2a-btn-sm" data-act="del" data-id="${esc(k.id)}">删除</button>
-        </td>
-      </tr>`;
-    }).join("");
+    if (cards) {
+      cards.innerHTML = keys.map((k) => {
+        const canCopy = !!(k.secret || k.key);
+        return `<article class="g2a-key-card" data-key-id="${esc(k.id)}">
+          <div class="g2a-key-card-title">${esc(k.name || "unnamed")}</div>
+          <div class="g2a-key-card-meta">${esc(k.prefix || "")}… · 请求 ${fmtNum(k.request_count || 0)}</div>
+          <div>${k.enabled ? '<span class="g2a-tag ok">启用</span>' : '<span class="g2a-tag bad">停用</span>'}
+            ${k.note ? `<span class="g2a-muted" style="margin-left:6px;font-size:12px">${esc(k.note)}</span>` : ""}
+          </div>
+          <div class="g2a-key-card-foot">
+            <button class="g2a-btn g2a-btn-primary g2a-btn-sm" data-act="copy" data-id="${esc(k.id)}">${canCopy ? "复制" : "重建复制"}</button>
+            <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="toggle" data-id="${esc(k.id)}" data-on="${k.enabled ? 0 : 1}">${k.enabled ? "停用" : "启用"}</button>
+            <button class="g2a-btn g2a-btn-danger g2a-btn-sm" data-act="del" data-id="${esc(k.id)}">删除</button>
+          </div>
+        </article>`;
+      }).join("");
+    }
+    if (body) {
+      body.innerHTML = keys.map((k) => {
+        const canCopy = !!(k.secret || k.key);
+        return `
+        <tr>
+          <td>${esc(k.name)}<div class="g2a-muted" style="font-size:0.75rem">${esc(k.note || "")}</div></td>
+          <td class="mono" title="${canCopy ? "点击复制完整 Key" : "缺少完整 Key，需重新生成"}">${esc(k.prefix)}…</td>
+          <td>${k.enabled ? '<span class="g2a-tag ok">启用</span>' : '<span class="g2a-tag bad">停用</span>'}</td>
+          <td>${k.request_count || 0}</td>
+          <td class="g2a-muted">${fmtTime(k.created_at)}</td>
+          <td class="g2a-actions">
+            <button class="g2a-btn g2a-btn-primary g2a-btn-sm" data-act="copy" data-id="${esc(k.id)}">${canCopy ? "复制" : "重建复制"}</button>
+            <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="toggle" data-id="${esc(k.id)}" data-on="${k.enabled ? 0 : 1}">${k.enabled ? "停用" : "启用"}</button>
+            <button class="g2a-btn g2a-btn-danger g2a-btn-sm" data-act="del" data-id="${esc(k.id)}">删除</button>
+          </td>
+        </tr>`;
+      }).join("");
+    }
   }).catch((e) => {
     const body = $("keys-tbody");
     if (body) body.innerHTML = `<tr><td colspan="6" class="g2a-muted">加载失败：${esc(e.message || e)}</td></tr>`;
+    if ($("keys-cards")) $("keys-cards").innerHTML = `<div class="g2a-empty">加载失败：${esc(e.message || e)}</div>`;
     toast(e.message || "加载 Keys 失败", false);
   });
 }
@@ -1271,11 +1643,16 @@ function fmtQuotaCell(p, liveQuota) {
   const q = liveQuota || p.last_quota || null;
   const poolDisabled = p.enabled === false || p.disabled_for_quota || !!(liveQuota && liveQuota.pool_disabled);
   if (!q) {
-    return `<span class="g2a-muted">未查询</span>
-      <div style="margin-top:4px"><button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="quota-one" data-id="${esc(p.id || "")}">查询</button></div>`;
+    return `<div class="g2a-quota">
+      <span class="g2a-muted">未查询</span>
+      <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="quota-one" data-id="${esc(p.id || "")}">查询</button>
+    </div>`;
   }
   if (q.error && !q.summary) {
-    return `<span class="g2a-tag bad">查询失败</span><div class="g2a-muted" style="font-size:0.72rem;margin-top:4px">${esc(q.error)}</div>`;
+    return `<div class="g2a-quota">
+      <span class="g2a-tag bad">查询失败</span>
+      <div class="g2a-muted" style="font-size:0.72rem">${esc(q.error)}</div>
+    </div>`;
   }
   const exhausted = q.exhausted || p.disabled_for_quota;
   const summary = (q.display && q.display.summary) || q.summary || "—";
@@ -1284,10 +1661,39 @@ function fmtQuotaCell(p, liveQuota) {
   else if (poolDisabled) pill = '<span class="g2a-tag warn">禁用·不计入汇总</span>';
   else if (q.unlimited_or_free) pill = '<span class="g2a-tag ok">免费/促销</span>';
   else pill = '<span class="g2a-tag ok">有额度</span>';
+
+  let usedPct = null;
+  const monthly = Number(q.monthly_limit);
+  const used = Number(q.used);
+  if (Number.isFinite(monthly) && monthly > 0 && Number.isFinite(used)) {
+    usedPct = clampPct((used / monthly) * 100);
+  } else if (q.usage_percent != null && Number.isFinite(Number(q.usage_percent))) {
+    usedPct = clampPct(q.usage_percent);
+  }
+  const remainingPct = usedPct == null ? null : clampPct(100 - usedPct);
+  const level = exhausted
+    ? "is-bad"
+    : (usedPct == null ? (q.unlimited_or_free ? "is-ok" : "is-muted") : meterLevel(usedPct, { invert: true }));
+
+  let meterHtml = "";
+  if (q.unlimited_or_free && !exhausted) {
+    meterHtml = renderMeter(100, { level: "is-ok", showPct: false, size: "sm" });
+  } else if (usedPct != null) {
+    const usedDisp = (q.display && q.display.used) || (Number.isFinite(used) ? ("$" + used.toFixed(2)) : "—");
+    const limDisp = (q.display && q.display.monthly_limit) || (Number.isFinite(monthly) ? ("$" + monthly.toFixed(2)) : "—");
+    const remDisp = (q.display && q.display.remaining) || (remainingPct != null ? (remainingPct.toFixed(0) + "%") : "—");
+    meterHtml = `${renderMeter(usedPct, { level: level, showPct: true, size: "sm" })}
+      <div class="g2a-quota-nums">${esc(usedDisp)} / ${esc(limDisp)} · 剩 ${esc(remDisp)}</div>`;
+  }
+
   const detail = exhausted && p.disabled_reason
-    ? `<div class="g2a-muted" style="font-size:0.72rem;margin-top:4px">${esc(p.disabled_reason)}</div>`
-    : `<div class="g2a-muted" style="font-size:0.72rem;margin-top:4px">${esc(summary)}</div>`;
-  return `${pill}${detail}`;
+    ? `<div class="g2a-muted" style="font-size:0.72rem">${esc(p.disabled_reason)}</div>`
+    : `<div class="g2a-muted" style="font-size:0.72rem">${esc(summary)}</div>`;
+  return `<div class="g2a-quota">
+    <div class="g2a-quota-row">${pill}</div>
+    ${meterHtml}
+    ${detail}
+  </div>`;
 }
 
 
@@ -1303,9 +1709,9 @@ function updateAccountSelectionInfo(filteredCount, pageCount) {
   const selected = selectedAccountIds.size;
   const q = (accountsSearchQuery || "").trim();
   const total = accountsTotal || accountsList.length;
-  el.textContent = q
-    ? `已选 ${selected} 个 · 匹配 ${total} · 本页 ${pageCount}`
-    : `已选 ${selected} 个 · 全部 ${total} · 本页 ${pageCount}`;
+  el.textContent = selected
+    ? (q ? `已选 ${selected} · 匹配 ${total} · 本页 ${pageCount}` : `已选 ${selected} · 全部 ${total} · 本页 ${pageCount}`)
+    : (q ? `未选择 · 匹配 ${total} · 本页 ${pageCount}` : `未选择 · 全部 ${total} · 本页 ${pageCount}`);
   const pageCheck = $("acc-check-page");
   if (pageCheck) {
     const pageIds = Array.from(document.querySelectorAll(".acc-check-one")).map(x => x.dataset.id);
@@ -1313,6 +1719,223 @@ function updateAccountSelectionInfo(filteredCount, pageCount) {
     pageCheck.checked = pageIds.length > 0 && selectedOnPage === pageIds.length;
     pageCheck.indeterminate = selectedOnPage > 0 && selectedOnPage < pageIds.length;
   }
+}
+
+
+function normalizePoolStats(raw, fallbackTotal) {
+  const p = (raw && typeof raw === "object") ? raw : {};
+  const num = (v, d = 0) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : d;
+  };
+  // Accept both nested pool{} and flat health fields (accounts_live / accounts_total…).
+  const total = num(
+    p.total != null ? p.total : (p.accounts_total != null ? p.accounts_total : fallbackTotal),
+    0
+  );
+  const live = num(
+    p.live != null ? p.live
+      : (p.rotatable != null ? p.rotatable
+        : (p.accounts_live != null ? p.accounts_live
+          : (p.enabled != null ? p.enabled : p.accounts_enabled))),
+    0
+  );
+  return {
+    mode: p.mode || p.account_mode || "",
+    total,
+    live,
+    rotatable: num(p.rotatable != null ? p.rotatable : p.accounts_live, live),
+    enabled: num(p.enabled != null ? p.enabled : p.accounts_enabled, live),
+    in_cooldown: num(p.in_cooldown != null ? p.in_cooldown : p.accounts_cooldown, 0),
+    quota_disabled: num(p.quota_disabled != null ? p.quota_disabled : p.accounts_quota_disabled, 0),
+    model_blocked: num(p.model_blocked != null ? p.model_blocked : p.accounts_model_blocked, 0),
+    expired: num(p.expired != null ? p.expired : p.accounts_expired, 0),
+    disabled: num(p.disabled != null ? p.disabled : p.accounts_disabled, 0),
+    source: p.source || "",
+  };
+}
+
+function updateAccountsPoolStrip(pool, mode) {
+  const p = normalizePoolStats(pool, accountsTotal || 0);
+  const set = (id, val) => { const el = $(id); if (el) el.textContent = (val == null || val === "") ? "—" : String(val); };
+  set("pool-m-total", p.total);
+  set("pool-m-live", p.live);
+  set("pool-m-cd", p.in_cooldown);
+  set("pool-m-exp", p.expired);
+  set("pool-m-quota", p.quota_disabled);
+  set("pool-m-block", p.model_blocked);
+  set("pool-m-off", p.disabled);
+  set("pool-m-mode", mode || p.mode || "—");
+  // Inject / refresh health meter under the strip if present.
+  const strip = $("acc-pool-stats");
+  if (strip) {
+    let host = $("pool-health-panel");
+    if (!host) {
+      host = document.createElement("div");
+      host.id = "pool-health-panel";
+      host.className = "g2a-pool-health";
+      strip.appendChild(host);
+    }
+    const hasAny = (p.total + p.live + p.in_cooldown + p.expired + p.quota_disabled + p.model_blocked + p.disabled) > 0;
+    if (!hasAny) {
+      host.innerHTML = `<div class="g2a-muted">暂无号池统计（可能尚未入库，或后端未返回 pool 字段）。</div>`;
+    } else {
+      host.innerHTML = renderPoolHealth(p, { account_count: p.total, active_count: p.live });
+    }
+  }
+}
+
+function accountPoolMeta(a) {
+  const p = (a && a._pool) || { id: a && a.id };
+  const enabled = p.enabled !== false;
+  const stackLen = Array.isArray(p.status_stack) ? p.status_stack.length : 0;
+  const cdCount = Number(p.cooldown_count || stackLen || 0) || 0;
+  const cooling = !!(p.in_cooldown || cdCount > 0 || stackLen > 0 || p.pool_status === "cooldown");
+  const quotaOff = !!p.disabled_for_quota;
+  const expired = !!(
+    p.pool_status === "expired"
+    || (a && a.expired)
+    || p.token_expired_at
+    || ["failed","expired","sso_failed","no_sso_removed","no_sso_deleted","sso_attempt"].includes(String(p.last_renew_status || ""))
+  );
+  const renewFails = Number(p.renew_fail_count || 0) || 0;
+  const streak = Number(p.consecutive_fails || 0) || 0;
+  let tone = "ok";
+  let label = "轮询中";
+  let tip = "正常参与轮询";
+  if (quotaOff) { tone = "bad"; label = "额度禁用"; tip = p.disabled_reason || "额度耗尽，已移出轮询"; }
+  else if (expired) {
+    tone = "bad"; label = "过期";
+    tip = ["已过期，已移出轮询", renewFails ? ("续期失败×" + renewFails) : "", p.last_renew_error || p.token_expired_reason || p.last_error || ""].filter(Boolean).join(" · ");
+  } else if (!enabled) { tone = "bad"; label = "已禁用"; tip = "手动禁用"; }
+  else if (cooling) {
+    tone = "warn"; label = cdCount > 1 ? ("冷却×" + cdCount) : "冷却中";
+    tip = ["冷却中", cdCount > 1 ? ("叠加×" + cdCount) : "", p.cooldown_code ? ("code=" + p.cooldown_code) : "", "单次测活成功即恢复"].filter(Boolean).join(" · ");
+  } else if (streak >= 2) { tone = "warn"; label = "连败" + streak; tip = "连续失败 " + streak + " 次"; }
+  return { p: p, enabled: enabled, cooling: cooling, quotaOff: quotaOff, expired: expired, tone: tone, label: label, tip: tip, streak: streak };
+}
+
+function accountStatusCell(a, meta) {
+  const tokenPill = a.expired
+    ? '<span class="g2a-tag bad">Token 过期</span>'
+    : '<span class="g2a-tag ok">Token 有效</span>';
+  const poolPill = '<span class="g2a-tag ' + meta.tone + '" title="' + esc(meta.tip) + '">' + esc(meta.label) + '</span>';
+  return '<div class="g2a-status-stack">' + poolPill + tokenPill + '</div>';
+}
+
+function accountOpsCell(a, meta) {
+  const enabled = meta.enabled;
+  const renewDisabled = a.has_refresh_token ? "" : ' disabled title="无 refresh_token，无法续期"';
+  return (
+    '<div class="g2a-acc-ops">' +
+      '<button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="renew-one" data-id="' + esc(a.id) + '"' + renewDisabled + '>续期</button>' +
+      '<button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="probe-one" data-id="' + esc(a.id) + '">测活</button>' +
+      '<button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="quota-one" data-id="' + esc(a.id) + '">额度</button>' +
+      '<button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="toggle-acc" data-id="' + esc(a.id) + '" data-on="' + (enabled ? 0 : 1) + '">' + (enabled ? "禁用" : "启用") + '</button>' +
+      '<button class="g2a-btn g2a-btn-danger g2a-btn-sm" data-act="rm-acc" data-id="' + esc(a.id) + '">移除</button>' +
+    '</div>'
+  );
+}
+
+let accountsViewMode = "cards";
+try {
+  const v = localStorage.getItem("g2a_acc_view");
+  if (v === "table" || v === "cards") accountsViewMode = v;
+} catch (_) {}
+
+function getAccountsViewMode() {
+  return accountsViewMode === "table" ? "table" : "cards";
+}
+
+function setAccountsViewMode(mode) {
+  accountsViewMode = mode === "table" ? "table" : "cards";
+  try { localStorage.setItem("g2a_acc_view", accountsViewMode); } catch (_) {}
+  const cardsBtn = $("acc-view-cards");
+  const tableBtn = $("acc-view-table");
+  if (cardsBtn) cardsBtn.classList.toggle("is-active", accountsViewMode === "cards");
+  if (tableBtn) tableBtn.classList.toggle("is-active", accountsViewMode === "table");
+  const grid = $("accounts-cards");
+  const wrap = $("accounts-table-wrap");
+  if (grid) {
+    grid.classList.toggle("hidden", accountsViewMode !== "cards");
+    grid.hidden = accountsViewMode !== "cards";
+  }
+  if (wrap) {
+    wrap.classList.toggle("hidden", accountsViewMode !== "table");
+    wrap.hidden = accountsViewMode !== "table";
+  }
+}
+
+function renderAccountCard(a) {
+  if (!a || !a.id) return "";
+  const meta = accountPoolMeta(a);
+  const p = meta.p;
+  const usage = (p.success_count || 0) + "√ / " + (p.fail_count || 0) + "× · 共 " + (p.request_count || 0);
+  const refreshPill = a.has_refresh_token
+    ? '<span class="g2a-tag ok" title="可自动 refresh">可续期</span>'
+    : '<span class="g2a-tag warn">无 refresh</span>';
+  const ssoPill = a.has_sso
+    ? '<span class="g2a-tag ok" title="账号库已保存 SSO cookie">SSO</span>'
+    : '<span class="g2a-tag" title="未保存 SSO cookie">无SSO</span>';
+  const liveQ = quotaCache[a.id];
+  const probeCell = fmtProbeCell(p.last_probe, p.last_error, p.blocked_model_ids);
+  const checked = selectedAccountIds.has(a.id) ? "checked" : "";
+  const selectedCls = selectedAccountIds.has(a.id) ? " is-selected" : "";
+  const expiryCell = fmtExpiry(a.expires_at);
+  const tone = meta.tone || "ok";
+  return (
+    '<article class="g2a-acc-card' + selectedCls + '" data-acc-id="' + esc(a.id) + '" data-tone="' + esc(tone) + '">' +
+      '<div class="g2a-acc-card-top">' +
+        '<label class="g2a-acc-card-check"><input type="checkbox" class="acc-check-one" data-id="' + esc(a.id) + '" ' + checked + ' /></label>' +
+        '<div class="g2a-acc-card-identity">' +
+          '<div class="g2a-acc-card-email">' + esc(a.email || "—") + '</div>' +
+          '<div class="g2a-acc-card-id" title="' + esc(a.id) + '">' + esc(a.id) + '</div>' +
+          '<div class="g2a-acc-card-status">' +
+            '<span class="g2a-tag ' + meta.tone + '" title="' + esc(meta.tip) + '">' + esc(meta.label) + '</span>' +
+            (a.expired ? '<span class="g2a-tag bad">Token 过期</span>' : '<span class="g2a-tag ok">Token 有效</span>') +
+            refreshPill + ssoPill +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="g2a-acc-card-body">' +
+        '<div class="g2a-acc-kv"><span>额度</span><div>' + fmtQuotaCell(Object.assign({}, p, { id: a.id }), liveQ) + '</div></div>' +
+        '<div class="g2a-acc-kv"><span>探测</span><div>' + probeCell + '</div></div>' +
+        '<div class="g2a-acc-kv"><span>过期</span><div>' + expiryCell + '</div></div>' +
+        '<div class="g2a-acc-kv"><span>用量</span><div class="g2a-muted">' + usage + '</div></div>' +
+      '</div>' +
+      '<div class="g2a-acc-card-foot">' + accountOpsCell(a, meta) + '</div>' +
+    '</article>'
+  );
+}
+
+function renderAccountTableRow(a) {
+  if (!a || !a.id) return "";
+  const meta = accountPoolMeta(a);
+  const p = meta.p;
+  const usage = (p.success_count || 0) + "√ / " + (p.fail_count || 0) + "× · 共 " + (p.request_count || 0);
+  const refreshPill = a.has_refresh_token
+    ? '<span class="g2a-tag ok" title="可自动 refresh">可续期</span>'
+    : '<span class="g2a-tag warn">无 refresh</span>';
+  const ssoPill = a.has_sso
+    ? '<span class="g2a-tag ok" title="账号库已保存 SSO cookie">SSO</span>'
+    : '<span class="g2a-tag" title="未保存 SSO cookie">无SSO</span>';
+  const liveQ = quotaCache[a.id];
+  const probeCell = fmtProbeCell(p.last_probe, p.last_error, p.blocked_model_ids);
+  const checked = selectedAccountIds.has(a.id) ? "checked" : "";
+  const expiryCell = fmtExpiry(a.expires_at);
+  return (
+    '<tr data-acc-id="' + esc(a.id) + '">' +
+      '<td class="col-check"><input type="checkbox" class="acc-check-one" data-id="' + esc(a.id) + '" ' + checked + ' /></td>' +
+      '<td class="col-email"><div class="g2a-acc-email">' + esc(a.email || "—") + '</div><div class="g2a-acc-id">' + esc(a.id) + '</div></td>' +
+      '<td class="col-status">' + accountStatusCell(a, meta) + '</td>' +
+      '<td class="col-usage g2a-muted" style="font-size:0.8rem">' + usage + '</td>' +
+      '<td class="col-quota" style="font-size:0.82rem;min-width:140px">' + fmtQuotaCell(Object.assign({}, p, { id: a.id }), liveQ) + '</td>' +
+      '<td class="col-probe" style="font-size:0.78rem;min-width:150px">' + probeCell + '</td>' +
+      '<td class="col-expiry" style="font-size:0.8rem;min-width:150px">' + expiryCell +
+        '<div class="g2a-status-stack" style="margin-top:6px">' + refreshPill + ssoPill + '</div></td>' +
+      '<td class="col-ops">' + accountOpsCell(a, meta) + '</td>' +
+    '</tr>'
+  );
 }
 
 function renderAccountsPage() {
@@ -1325,91 +1948,36 @@ function renderAccountsPage() {
     __empty.classList.toggle("hidden", hide);
     __empty.style.display = hide ? "none" : "block";
   }
+
+  setAccountsViewMode(getAccountsViewMode());
+  const mode = getAccountsViewMode();
+  const grid = $("accounts-cards");
   const tbody = $("accounts-tbody");
-  if (!tbody) return;
+  const emptyMsg = (accountsTotal || 0) ? "无匹配账号" : "无账号";
+
   if (accountsLoading && !pageItems.length) {
-    tbody.innerHTML = `<tr><td colspan="9" class="g2a-muted">加载账号中…</td></tr>`;
+    if (grid && mode === "cards") {
+      grid.innerHTML = Array.from({ length: 6 }).map(() => '<div class="g2a-acc-skel"></div>').join("");
+    }
+    if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="g2a-muted">加载账号中…</td></tr>`;
+  } else if (!pageItems.length) {
+    if (grid) grid.innerHTML = "";
+    if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="g2a-muted">${emptyMsg}</td></tr>`;
   } else {
-    tbody.innerHTML = pageItems.map((a) => {
-      const p = a._pool || { id: a.id };
-      const enabled = p.enabled !== false;
-      const stackLen = Array.isArray(p.status_stack) ? p.status_stack.length : 0;
-      const cdCount = Number(p.cooldown_count || stackLen || 0) || 0;
-      const cooling = !!(p.in_cooldown || cdCount > 0 || stackLen > 0 || p.pool_status === "cooldown");
-      const quotaOff = p.disabled_for_quota;
-      const expired = !!(
-        p.pool_status === "expired"
-        || a.expired
-        || p.token_expired_at
-        || ["failed","expired","sso_failed","no_sso_removed","no_sso_deleted","sso_attempt"].includes(String(p.last_renew_status || ""))
-      );
-      const renewFails = Number(p.renew_fail_count || 0) || 0;
-      const streak = Number(p.consecutive_fails || 0) || 0;
-      const cdCode = p.cooldown_code || "";
-      const cdModel = p.cooldown_model || "";
-      const cdTok = (p.cooldown_tokens_actual != null && p.cooldown_tokens_limit != null)
-        ? `${p.cooldown_tokens_actual}/${p.cooldown_tokens_limit}` : "";
-      let poolLabel;
-      if (quotaOff) poolLabel = '<span class="g2a-tag bad">额度禁用</span>';
-      else if (expired) {
-        const tip = [
-          "已过期，已移出轮询",
-          renewFails ? `续期失败×${renewFails}` : "",
-          p.last_renew_error || p.token_expired_reason || p.last_error || "",
-          p.last_renew_status === "no_sso_removed" || p.last_renew_status === "no_sso_deleted" ? "无 SSO，续不上 AT 已删除" : "",
-          p.last_renew_status === "sso_failed" ? "SSO 重登失败" : "",
-        ].filter(Boolean).join(" · ");
-        poolLabel = `<span class="g2a-tag bad" title="${esc(tip)}">过期</span>`;
-      }
-      else if (!enabled) poolLabel = '<span class="g2a-tag bad">已禁用</span>';
-      else if (cooling) {
-        const n = cdCount > 0 ? cdCount : 1;
-        const tip = [
-          "冷却中",
-          n > 1 ? `叠加×${n}` : "",
-          cdCode ? `code=${cdCode}` : "",
-          cdModel ? `model=${cdModel}` : "",
-          cdTok ? `tokens ${cdTok}` : "",
-          "单次测活成功即恢复正常",
-        ].filter(Boolean).join(" · ");
-        poolLabel = `<span class="g2a-tag warn" title="${esc(tip)}">冷却中</span>`;
-      }
-      else if (streak >= 2) poolLabel = `<span class="g2a-tag warn">轮询中 · 连败${streak}</span>`;
-      else poolLabel = '<span class="g2a-tag ok">轮询中</span>';
-      const usage = `${p.success_count || 0}√ / ${p.fail_count || 0}× · 共 ${p.request_count || 0}`;
-      const refreshPill = a.has_refresh_token
-        ? '<span class="g2a-tag ok" title="可自动 refresh">可自动续期</span>'
-        : '<span class="g2a-tag warn">无 refresh</span>';
-      const ssoPill = a.has_sso
-        ? '<span class="g2a-tag ok" title="账号库已保存 SSO cookie">有SSO</span>'
-        : '<span class="g2a-tag" title="未保存 SSO cookie">无SSO</span>';
-      const liveQ = quotaCache[a.id];
-      const probeCell = fmtProbeCell(p.last_probe, p.last_error, p.blocked_model_ids);
-      const checked = selectedAccountIds.has(a.id) ? "checked" : "";
-      const expiryCell = fmtExpiry(a.expires_at);
-      return `
-    <tr data-acc-id="${esc(a.id)}">
-      <td><input type="checkbox" class="acc-check-one" data-id="${esc(a.id)}" ${checked} /></td>
-      <td>${esc(a.email || "—")}<div class="muted mono" style="font-size:0.72rem">${esc(a.id)}</div></td>
-      <td>${a.expired ? '<span class="g2a-tag bad">已过期</span>' : '<span class="g2a-tag ok">有效</span>'}</td>
-      <td>${poolLabel}</td>
-      <td class="g2a-muted" style="font-size:0.8rem">${usage}</td>
-      <td style="font-size:0.82rem;min-width:140px">${fmtQuotaCell({ ...p, id: a.id }, liveQ)}</td>
-      <td style="font-size:0.78rem;min-width:160px">${probeCell}</td>
-      <td style="font-size:0.8rem;min-width:150px">
-        ${expiryCell}
-        <div style="margin-top:6px">${refreshPill} ${ssoPill}</div>
-      </td>
-      <td class="g2a-actions">
-        <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="renew-one" data-id="${esc(a.id)}" ${a.has_refresh_token ? "" : "disabled title=\"无 refresh_token，无法续期\""}>续期</button>
-        <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="probe-one" data-id="${esc(a.id)}">模型测试</button>
-        <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="quota-one" data-id="${esc(a.id)}">额度</button>
-        <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="toggle-acc" data-id="${esc(a.id)}" data-on="${enabled ? 0 : 1}">${enabled ? "禁用" : "启用"}</button>
-        <button class="g2a-btn g2a-btn-danger g2a-btn-sm" data-act="rm-acc" data-id="${esc(a.id)}">移除</button>
-      </td>
-    </tr>`;
-    }).join("") || `<tr><td colspan="9" class="g2a-muted">${(accountsTotal || 0) ? "无匹配账号" : "无账号"}</td></tr>`;
+    // Render only the active view for performance; inactive view stays empty until switched.
+    if (mode === "cards" && grid) {
+      const fragParts = new Array(pageItems.length);
+      for (let i = 0; i < pageItems.length; i++) fragParts[i] = renderAccountCard(pageItems[i]);
+      grid.innerHTML = fragParts.join("");
+      if (tbody) tbody.innerHTML = "";
+    } else if (tbody) {
+      const fragParts = new Array(pageItems.length);
+      for (let i = 0; i < pageItems.length; i++) fragParts[i] = renderAccountTableRow(pageItems[i]);
+      tbody.innerHTML = fragParts.join("");
+      if (grid) grid.innerHTML = "";
+    }
   }
+
   if ($("acc-page-info")) {
     const src = (window.__g2aAccountsStore && window.__g2aAccountsStore.source) || "";
     const srcTxt = src === "postgres" ? " · 数据库" : (src ? ` · ${src}` : "");
@@ -1441,6 +2009,10 @@ async function hydrateQuotaCacheFromDB() {
     _quotaCacheHydrated = true;
     if (changed) {
       try { renderAccountsPage(); } catch (_) {}
+    try {
+      const pool = (dashCache && dashCache.pool) || (statusCache && statusCache.pool) || {};
+      updateAccountsPoolStrip(Object.assign({}, pool, { total: accountsTotal || pool.total }), (dashCache && dashCache.account_mode) || (statusCache && statusCache.account_mode) || "");
+    } catch (_) {}
     }
   } catch (_) {
     // ignore
@@ -1448,17 +2020,27 @@ async function hydrateQuotaCacheFromDB() {
 }
 
 async function loadAccountsPage({ reset = false } = {}) {
+  const grid = $("accounts-cards");
   const tbody = $("accounts-tbody");
   if (reset) accountsPage = 1;
-  if (tbody) tbody.innerHTML = `<tr><td colspan="9" class="g2a-muted">加载账号中…</td></tr>`;
   accountsLoading = true;
+  // Show lightweight skeleton only when nothing is on screen yet.
+  if ((!accountsList || !accountsList.length)) {
+    if (grid && getAccountsViewMode() === "cards") {
+      grid.innerHTML = Array.from({ length: 6 }).map(() => '<div class="g2a-acc-skel"></div>').join("");
+    } else if (tbody) {
+      tbody.innerHTML = `<tr><td colspan="8" class="g2a-muted">加载账号中…</td></tr>`;
+    }
+  }
   const seq = ++accountsLoadSeq;
   const q = (accountsSearchQuery || ($("acc-search") && $("acc-search").value) || "").trim();
   accountsSearchQuery = q;
   if ($("acc-sort") && $("acc-sort").value) accountsSort = $("acc-sort").value;
   if ($("acc-filter-sso")) accountsSsoFilter = $("acc-filter-sso").value || "";
   const sort = accountsSort || "newest";
-  const pageSize = accountsPageSize || 25;
+  // Cards default to denser pages without forcing huge DOM.
+  if (!accountsPageSize) accountsPageSize = 12;
+  const pageSize = accountsPageSize || 12;
   const page = accountsPage || 1;
   const ssoQs = (accountsSsoFilter === "1" || accountsSsoFilter === "0")
     ? `&has_sso=${encodeURIComponent(accountsSsoFilter === "1" ? "true" : "false")}`
@@ -1470,14 +2052,19 @@ async function loadAccountsPage({ reset = false } = {}) {
     );
     if (seq !== accountsLoadSeq) return;
     const rawAccounts = Array.isArray(data && data.accounts) ? data.accounts : [];
-    accountsList = rawAccounts.map((a) => ({ ...a, _pool: a._pool || { id: a.id } }));
-    // hydrate quota cache from DB-backed last_quota so UI shows cached status immediately
-    accountsList.forEach((a) => {
-      const lq = a && a._pool && a._pool.last_quota;
-      if (a && a.id && lq && typeof lq === "object") {
-        quotaCache[a.id] = { ...lq, account_id: a.id, cached: true };
+    const nextList = new Array(rawAccounts.length);
+    for (let i = 0; i < rawAccounts.length; i++) {
+      const a = rawAccounts[i] || {};
+      const id = a.id;
+      const pool = a._pool || { id };
+      nextList[i] = { ...a, _pool: pool };
+      const lq = pool && pool.last_quota;
+      if (id && lq && typeof lq === "object") {
+        quotaCache[id] = { ...lq, account_id: id, cached: true };
       }
-    });
+    }
+    accountsList = nextList;
+    _quotaCacheHydrated = true;
     accountsTotal = Number(data.total != null ? data.total : (data.account_count || accountsList.length)) || 0;
     accountsTotalPages = Number(data.total_pages || Math.max(1, Math.ceil((accountsTotal || 0) / pageSize))) || 1;
     accountsPage = Number(data.page || page) || 1;
@@ -1489,7 +2076,6 @@ async function loadAccountsPage({ reset = false } = {}) {
       }
     }
     if (data.pool && statusCache) statusCache.pool = Object.assign({}, statusCache.pool || {}, data.pool);
-    // Remember durable store source so UI can show "数据库" instead of auth.json.
     window.__g2aAccountsStore = {
       source: data.store_source || data.store_backend || "file",
       auth_file_role: data.auth_file_role || (data.store_source === "postgres" ? "mirror" : "primary"),
@@ -1500,20 +2086,28 @@ async function loadAccountsPage({ reset = false } = {}) {
         ? "Grok 账号、设备码登录、额度与导入导出 · 数据源：数据库"
         : "Grok 账号、设备码登录、额度与导入导出";
     }
-    console.info(
-      "[accounts] page", accountsPage, "/", accountsTotalPages,
-      "rows", accountsList.length, "total", accountsTotal,
-      "store", window.__g2aAccountsStore.source
-    );
     accountsLoading = false;
     renderAccountsPage();
-    hydrateQuotaCacheFromDB();
+    try {
+      // Prefer page payload pool (SQL pool_counts). Never invent live=total.
+      const pool = normalizePoolStats(
+        (data && data.pool) || (dashCache && dashCache.pool) || (statusCache && statusCache.pool) || {},
+        accountsTotal || 0
+      );
+      if (statusCache) statusCache.pool = Object.assign({}, statusCache.pool || {}, pool);
+      if (dashCache) dashCache.pool = Object.assign({}, dashCache.pool || {}, pool);
+      updateAccountsPoolStrip(
+        pool,
+        (data && data.account_mode) || (dashCache && dashCache.account_mode) || (statusCache && statusCache.account_mode) || pool.mode || ""
+      );
+    } catch (_) {}
   } catch (e) {
     if (seq !== accountsLoadSeq) return;
     accountsLoading = false;
     console.error("[accounts] load failed", e);
     toast(e.message || "加载账号失败", false);
-    if (tbody) tbody.innerHTML = `<tr><td colspan="9" class="g2a-muted">加载失败：${esc(e.message || e)}</td></tr>`;
+    if (grid) grid.innerHTML = `<div class="g2a-empty">加载失败：${esc(e.message || e)}</div>`;
+    if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="g2a-muted">加载失败：${esc(e.message || e)}</td></tr>`;
   }
 }
 
@@ -1598,83 +2192,27 @@ function upsertAccountInList(partial) {
 }
 
 function renderOneAccountRow(account) {
+  // Back-compat alias used by patch path.
   if (!account || !account.id) return "";
-  const a = account;
-  const p = a._pool || { id: a.id };
-  const enabled = p.enabled !== false;
-  const stackLen = Array.isArray(p.status_stack) ? p.status_stack.length : 0;
-  const cdCount = Number(p.cooldown_count || stackLen || 0) || 0;
-  const cooling = !!(p.in_cooldown || cdCount > 0 || stackLen > 0 || p.pool_status === "cooldown");
-  const quotaOff = p.disabled_for_quota;
-  const expired = !!(
-    p.pool_status === "expired"
-    || a.expired
-    || p.token_expired_at
-    || ["failed","expired","sso_failed","no_sso_removed","no_sso_deleted","sso_attempt"].includes(String(p.last_renew_status || ""))
-  );
-  const renewFails = Number(p.renew_fail_count || 0) || 0;
-  let poolLabel;
-  if (quotaOff) poolLabel = '<span class="g2a-tag bad">额度禁用</span>';
-  else if (expired) {
-    const tip = [
-      "已过期，已移出轮询",
-      renewFails ? `续期失败×${renewFails}` : "",
-      p.last_renew_error || p.token_expired_reason || p.last_error || "",
-      p.last_renew_status === "no_sso_removed" || p.last_renew_status === "no_sso_deleted" ? "无 SSO，续不上 AT 已删除" : "",
-    ].filter(Boolean).join(" · ");
-    poolLabel = `<span class="g2a-tag bad" title="${esc(tip)}">过期</span>`;
-  }
-  else if (!enabled) poolLabel = '<span class="g2a-tag bad">已禁用</span>';
-  else if (cooling) {
-    const n = cdCount > 0 ? cdCount : 1;
-    const tip = n > 1 ? `冷却中 · 叠加×${n} · 单次测活成功即恢复` : "冷却中 · 单次测活成功即恢复";
-    poolLabel = `<span class="g2a-tag warn" title="${esc(tip)}">冷却中</span>`;
-  }
-  else poolLabel = '<span class="g2a-tag ok">轮询中</span>';
-  const usage = `${p.success_count || 0}√ / ${p.fail_count || 0}× · 共 ${p.request_count || 0}`;
-  const refreshPill = a.has_refresh_token
-    ? '<span class="g2a-tag ok" title="可自动 refresh">可自动续期</span>'
-    : '<span class="g2a-tag warn">无 refresh</span>';
-  const ssoPill = a.has_sso
-    ? '<span class="g2a-tag ok" title="账号库已保存 SSO cookie">SSO</span>'
-    : '<span class="g2a-tag" title="未保存 SSO cookie">无SSO</span>';
-  const liveQ = quotaCache[a.id];
-  const probeCell = fmtProbeCell(p.last_probe, p.last_error, p.blocked_model_ids);
-  const checked = selectedAccountIds.has(a.id) ? "checked" : "";
-  const expiryCell = fmtExpiry(a.expires_at);
-  return `
-    <tr data-acc-id="${esc(a.id)}">
-      <td><input type="checkbox" class="acc-check-one" data-id="${esc(a.id)}" ${checked} /></td>
-      <td>${esc(a.email || "—")}<div class="muted mono" style="font-size:0.72rem">${esc(a.id)}</div></td>
-      <td>${a.expired ? '<span class="g2a-tag bad">已过期</span>' : '<span class="g2a-tag ok">有效</span>'}</td>
-      <td>${poolLabel}</td>
-      <td class="g2a-muted" style="font-size:0.8rem">${usage}</td>
-      <td style="font-size:0.82rem;min-width:140px">${fmtQuotaCell({ ...p, id: a.id }, liveQ)}</td>
-      <td style="font-size:0.78rem;min-width:160px">${probeCell}</td>
-      <td style="font-size:0.8rem;min-width:150px">
-        ${expiryCell}
-        <div style="margin-top:6px">${refreshPill} ${ssoPill}</div>
-      </td>
-      <td class="g2a-actions">
-        <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="renew-one" data-id="${esc(a.id)}" ${a.has_refresh_token ? "" : "disabled title=\"无 refresh_token，无法续期\""}>续期</button>
-        <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="probe-one" data-id="${esc(a.id)}">模型测试</button>
-        <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="quota-one" data-id="${esc(a.id)}">额度</button>
-        <button class="g2a-btn g2a-btn-default g2a-btn-sm" data-act="toggle-acc" data-id="${esc(a.id)}" data-on="${enabled ? 0 : 1}">${enabled ? "禁用" : "启用"}</button>
-        <button class="g2a-btn g2a-btn-danger g2a-btn-sm" data-act="rm-acc" data-id="${esc(a.id)}">移除</button>
-      </td>
-    </tr>`;
+  return getAccountsViewMode() === "table"
+    ? renderAccountTableRow(account)
+    : renderAccountCard(account);
 }
 
 function patchAccountRowById(id) {
   if (!id) return;
-  const row = document.querySelector(`tr[data-acc-id="${CSS.escape(String(id))}"]`);
   const acc = (accountsList || []).find((a) => a.id === id);
   if (!acc) return;
   const html = renderOneAccountRow(acc);
-  if (row) {
-    row.outerHTML = html;
+  const mode = getAccountsViewMode();
+  const sel = mode === "table"
+    ? `tr[data-acc-id="${CSS.escape(String(id))}"]`
+    : `article.g2a-acc-card[data-acc-id="${CSS.escape(String(id))}"]`;
+  const node = document.querySelector(sel);
+  if (node) {
+    node.outerHTML = html;
   } else {
-    // fallback: only re-render page if row not in DOM
+    // Avoid full page rebuild unless the node is missing entirely.
     try { renderAccountsPage(); } catch (_) {}
   }
 }
@@ -1687,15 +2225,17 @@ function refreshOneAccountLocal(id, patch) {
 }
 
 function setRowBusy(id, busy, label) {
-  const row = document.querySelector(`tr[data-acc-id="${CSS.escape(String(id))}"]`);
-  if (row) {
+  const nodes = document.querySelectorAll(
+    `tr[data-acc-id="${CSS.escape(String(id))}"], article.g2a-acc-card[data-acc-id="${CSS.escape(String(id))}"]`
+  );
+  nodes.forEach((row) => {
     row.classList.toggle("is-busy", !!busy);
     if (busy && label) row.dataset.busyLabel = label;
     else delete row.dataset.busyLabel;
-  }
-  const buttons = row
-    ? row.querySelectorAll("button[data-id]")
-    : document.querySelectorAll(`button[data-id="${CSS.escape(String(id))}"]`);
+  });
+  const buttons = document.querySelectorAll(
+    `tr[data-acc-id="${CSS.escape(String(id))}"] button[data-id], article.g2a-acc-card[data-acc-id="${CSS.escape(String(id))}"] button[data-id]`
+  );
   buttons.forEach((btn) => {
     btn.disabled = !!busy;
     if (busy) {
@@ -1714,19 +2254,6 @@ function setRowBusy(id, busy, label) {
       delete btn.dataset.label;
     }
   });
-  // Live status cell hint while busy.
-  if (row) {
-    const statusCell = row.children && row.children[3];
-    if (statusCell) {
-      if (busy && label) {
-        if (!statusCell.dataset.prevHtml) statusCell.dataset.prevHtml = statusCell.innerHTML;
-        statusCell.innerHTML = `<span class="g2a-tag warn">${esc(label)}</span>`;
-      } else if (statusCell.dataset.prevHtml) {
-        // Will be replaced by patchAccountRowById shortly; keep fallback.
-        delete statusCell.dataset.prevHtml;
-      }
-    }
-  }
 }
 
 function poolPatchFromProbeResponse(r) {
@@ -2076,8 +2603,20 @@ async function refreshAllQuota(force = true) {
     if (qs) {
       const total = data.count ?? rows.length;
       const exhausted = data.exhausted_count ?? rows.filter(x => x.exhausted || x.auto_disabled).length;
+      const okN = data.ok_count != null ? data.ok_count : rows.filter(x => x.ok && !x.exhausted).length;
       const cached = data.cached ? "缓存" : "实时";
-      qs.textContent = `额度(${cached})：${total} 个账号 · 耗尽 ${exhausted}`;
+      const healthyPct = total > 0 ? clampPct((okN / total) * 100) : 0;
+      const exhaustPct = total > 0 ? clampPct((exhausted / total) * 100) : 0;
+      qs.className = "g2a-quota-summary";
+      qs.innerHTML = `
+        <div>
+          <div class="g2a-muted" style="margin-bottom:6px">额度汇总（${esc(cached)}）· ${total} 账号 · 可用 ${okN} · 耗尽 ${exhausted}</div>
+          ${renderMeter(healthyPct, { label: "可用占比", level: meterLevel(healthyPct) })}
+        </div>
+        <div>
+          ${renderMeter(exhaustPct, { label: "耗尽占比", level: meterLevel(exhaustPct, { invert: true }) })}
+        </div>
+      `;
     }
     const ok = (data.ok_count != null ? data.ok_count : rows.filter(x => x.ok && !x.exhausted).length);
     toast(force ? `额度已刷新：可用 ${ok}/${data.count ?? rows.length}` : `已加载缓存额度：${rows.length} 条`, true);
@@ -2114,10 +2653,15 @@ async function loadModels() {
 function renderModels() {
   const models = (dashCache && Array.isArray(dashCache.models) ? dashCache.models : []) || [];
   const tbody = $("models-tbody");
-  if (!tbody) return;
-  // Subtitle count if present
+  const cards = $("models-cards");
+  if ($("models-k-total")) $("models-k-total").textContent = String(models.length || 0);
+  if ($("models-k-default")) $("models-k-default").textContent = (dashCache && dashCache.default_model) || "—";
+  if ($("models-k-src")) {
+    const st = (dashCache && (dashCache.models_storage || dashCache.models_meta)) || {};
+    $("models-k-src").textContent = (st.source || st.storage || st.origin || "—");
+  }
   try {
-    const head = tbody.closest(".g2a-card");
+    const head = tbody && tbody.closest(".g2a-card");
     const sub = head && head.querySelector(".g2a-card-head p");
     if (sub) {
       sub.textContent = models.length
@@ -2125,6 +2669,16 @@ function renderModels() {
         : "模型目录为空。请点「同步上游模型」拉取并写入数据库。";
     }
   } catch (_) {}
+  if (cards) {
+    cards.innerHTML = models.map((m) => `
+      <article class="g2a-model-card">
+        <div class="g2a-model-card-title">${esc(m.name || m.id || "—")}</div>
+        <div class="g2a-model-card-meta">${esc(m.id || "")}</div>
+        <div class="g2a-muted" style="font-size:12px">Context ${m.context_window ? Number(m.context_window).toLocaleString() : "—"} · Reasoning ${m.supports_reasoning_effort ? "是" : "—"}</div>
+      </article>
+    `).join("") || `<div class="g2a-empty"><div class="g2a-empty-title">暂无模型</div><div class="g2a-muted">点「同步上游模型」拉取目录。</div></div>`;
+  }
+  if (!tbody) return;
   tbody.innerHTML = models.map(m => `
     <tr>
       <td class="mono">${esc(m.id || "")}</td>
@@ -2512,6 +3066,7 @@ pip install -r requirements.txt
 const REG_CONFIG_KEY = "g2a_registration_config_v1";
 
 function clearRegTrack() {
+  try { localStorage.removeItem(REG_TRACK_KEY); } catch (_) {}
   try { sessionStorage.removeItem(REG_TRACK_KEY); } catch (_) {}
 }
 
@@ -2525,6 +3080,7 @@ function resetRegProgressForNewTask() {
   regSessionIds = [];
   regFinishedNotified = false;
   regStopping = false;
+  setRegPaused(false);
   regPollInFlight = false;
   regLastLogText = "";
   regLastStatusText = "";
@@ -2543,13 +3099,14 @@ function saveRegTrack() {
       clearRegTrack();
       return;
     }
-    sessionStorage.setItem(
+    localStorage.setItem(
       REG_TRACK_KEY,
       JSON.stringify({
         batch_id: regBatchId || null,
         session_id: regSessionId || null,
         session_ids: Array.isArray(regSessionIds) ? regSessionIds.slice(0, 200) : [],
         finished: !!regFinishedNotified,
+        paused: !!regPaused,
         saved_at: Date.now(),
       })
     );
@@ -2558,7 +3115,7 @@ function saveRegTrack() {
 
 function loadRegTrack() {
   try {
-    const raw = sessionStorage.getItem(REG_TRACK_KEY);
+    const raw = localStorage.getItem(REG_TRACK_KEY) || sessionStorage.getItem(REG_TRACK_KEY);
     if (!raw) return null;
     const obj = JSON.parse(raw);
     if (!obj || typeof obj !== "object") return null;
@@ -2568,6 +3125,8 @@ function loadRegTrack() {
       clearRegTrack();
       return null;
     }
+    // One-time migration from the old tab-scoped storage.
+    try { localStorage.setItem(REG_TRACK_KEY, raw); } catch (_) {}
     return obj;
   } catch (_) {
     return null;
@@ -2588,6 +3147,7 @@ function applyRegTrack(track) {
   // Always rehydrate finished flag from storage; never leave stale true/false from
   // a previous soft-nav session.
   regFinishedNotified = !!track.finished;
+  setRegPaused(!!track.paused);
   return hasTrackedRegTask();
 }
 
@@ -2600,6 +3160,7 @@ function dismissRegProgressCard() {
   regSessionIds = [];
   regFinishedNotified = false;
   regStopping = false;
+  setRegPaused(false);
   regPollInFlight = false;
   regLastLogText = "";
   regLastStatusText = "";
@@ -2619,6 +3180,47 @@ function stopRegPolling() {
   regPollTimer = null;
   regPollInFlight = false;
   regPollPending = false;
+}
+
+function setRegPaused(paused) {
+  regPaused = !!paused;
+  for (const id of ["btn-pause-reg", "btn-pause-reg-inline"]) {
+    const button = $(id);
+    if (!button) continue;
+    button.textContent = regPaused ? "继续排队" : "暂停排队";
+    button.setAttribute("aria-pressed", regPaused ? "true" : "false");
+  }
+}
+
+async function toggleRegistrationPause() {
+  if (!regBatchId) {
+    await restoreActiveRegistration({ force: true, toastIfEmpty: false });
+  }
+  if (!regBatchId) {
+    toast("当前没有可暂停的注册批次", false);
+    return;
+  }
+  const buttons = [$("btn-pause-reg"), $("btn-pause-reg-inline")].filter(Boolean);
+  for (const button of buttons) button.disabled = true;
+  try {
+    const action = regPaused ? "resume?force=0" : "pause";
+    const result = await api(
+      "/accounts/register-email/batches/" + encodeURIComponent(regBatchId) + "/" + action,
+      { method: "POST", body: "{}" }
+    );
+    setRegPaused(!regPaused);
+    regStopping = false;
+    regFinishedNotified = false;
+    setRegStatusText(regPaused ? "paused" : "running");
+    saveRegTrack();
+    toast(result.message || (regPaused ? "已暂停排队" : "已继续排队"), true);
+    startRegPolling({ immediate: true, intervalMs: regPaused ? 2000 : 1000 });
+  } catch (e) {
+    toast((e && e.message) || "切换暂停状态失败", false);
+    await pollRegSession().catch(() => {});
+  } finally {
+    for (const button of buttons) button.disabled = false;
+  }
 }
 
 function isNotFoundError(err) {
@@ -2669,9 +3271,13 @@ function startRegPolling({ immediate = true, intervalMs = 1000 } = {}) {
 async function stopRegistration() {
   const hasTrack = !!(regBatchId || regSessionId || (regSessionIds && regSessionIds.length));
   if (!hasTrack) {
-    // Still allow stop-all for leftover server sessions.
-    if (!confirm("停止全部进行中的注册会话？")) return;
-  } else if (!confirm(regBatchId ? `停止批次 ${regBatchId} 的全部注册？` : "停止当前注册会话？")) {
+    // Still allow real cancel for leftover server sessions.
+    if (!confirm("终止全部进行中的注册会话？此操作不可继续。")) return;
+  } else if (!confirm(
+    regBatchId
+      ? `终止批次 ${regBatchId}？正在执行的任务会尽快退出，且不会自动继续。`
+      : "终止当前注册会话？此操作不可继续。"
+  )) {
     return;
   }
   try {
@@ -2679,6 +3285,7 @@ async function stopRegistration() {
     if ($("btn-stop-reg-inline")) $("btn-stop-reg-inline").disabled = true;
     // Mark stopping before network round-trip so poll cannot flip UI back to "running".
     regStopping = true;
+    setRegPaused(false);
     regFinishedNotified = false;
     setRegStatusText("stopping");
     let r = null;
@@ -2755,13 +3362,13 @@ async function stopRegistration() {
       toast(r && r.message ? r.message : "注册任务已不存在", true);
       return;
     }
-    toast(r && r.message ? r.message : "已请求停止注册", !!(r && r.ok !== false));
+    toast(r && r.message ? r.message : "已请求终止注册", !!(r && r.ok !== false));
     setRegStatusText("stopping");
-    // Append one stable stop note; do not wipe existing progress log.
+    // Append one stable cancel note; do not wipe existing progress log.
     const prev = regLastLogText && regLastLogText !== "—" ? regLastLogText : "";
     const stopNote = [
       "",
-      "[stop] 已请求停止注册，等待进行中的任务退出…",
+      "[cancel] 已请求终止注册，等待进行中的任务退出（不会自动继续）…",
       regBatchId ? `batch_id: ${regBatchId}` : "",
       regSessionId ? `session_id: ${regSessionId}` : "",
       r && r.message ? `message: ${r.message}` : "",
@@ -3446,6 +4053,11 @@ function adoptRegSessions(sessions, { batch = null, continuePolling = true } = {
     (batchObj && (batchObj.batch_status || batchObj.status)) || ""
   ).toLowerCase();
   const batchRunning = Number((batchObj && batchObj.running) || 0) > 0;
+  const batchPaused = !!(
+    batchObj &&
+    (batchObj.pause_requested || batchStatus === "paused")
+  );
+  setRegPaused(batchPaused);
   const batchDone =
     !!batchObj &&
     (batchStatus === "done" ||
@@ -3464,7 +4076,9 @@ function adoptRegSessions(sessions, { batch = null, continuePolling = true } = {
   const allTerminal =
     list.length > 0 &&
     list.every((s) => isRegTerminalStatus(regStatusOf(s)));
-  const finished = !!wasFinished || !!batchDone || (allTerminal && !batchRunning);
+  const finished =
+    !batchPaused &&
+    (!!wasFinished || !!batchDone || (allTerminal && !batchRunning && !regBatchId));
 
   // Placeholder sessions for UI only when real session objects are missing.
   // Never fake "running" for an already-finished batch — that freezes the card.
@@ -3516,7 +4130,7 @@ function adoptRegSessions(sessions, { batch = null, continuePolling = true } = {
   // Live task only.
   regFinishedNotified = false;
   if (continuePolling) {
-    startRegPolling({ immediate: true, intervalMs: 1000 });
+    startRegPolling({ immediate: true, intervalMs: batchPaused ? 2000 : 1000 });
   }
   saveRegTrack();
   return true;
@@ -3663,7 +4277,7 @@ async function restoreActiveRegistration({ force = false, toastIfEmpty = false }
         // done >= total with no running → finished even if status lagging.
         if (total > 0 && done >= total && running <= 0) return false;
         // Only treat as active when status is clearly non-terminal / in-flight.
-        if (st === "running" || st === "starting" || st === "stopping" || st === "queued") {
+        if (st === "running" || st === "starting" || st === "stopping" || st === "queued" || st === "paused") {
           return true;
         }
         // Unknown / empty status with no running workers is a ghost — ignore.
@@ -4187,6 +4801,11 @@ async function pollRegSession() {
     const batchStatus = String(
       (batch && (batch.batch_status || batch.status)) || ""
     ).toLowerCase();
+    const batchPaused = !!(
+      batch &&
+      (batch.pause_requested || batchStatus === "paused")
+    );
+    setRegPaused(batchPaused);
     const batchRunningNow = Number((batch && batch.running) || 0) > 0;
     const batchDone =
       batch &&
@@ -4217,8 +4836,9 @@ async function pollRegSession() {
     // Also finish when every observed session is terminal and batch reports no running workers,
     // even if the UI only holds a compact window of sessions.
     const finished =
-      !!batchDone ||
+      (!batchPaused && !!batchDone) ||
       (allTerminal &&
+        !batchPaused &&
         !batchRunningNow &&
         (targetTotal <= 0 ||
           sessions.length >= targetTotal ||
@@ -4231,7 +4851,12 @@ async function pollRegSession() {
     const importedIds = collectImportedAccountIds(sessions);
     const needProbe = importedIds.filter((id) => !regProbedIds.has(id));
     const backendProbed = sessions.some(
-      (s) => s && s.probe && (s.probe.count > 0 || (Array.isArray(s.probe.results) && s.probe.results.length))
+      (s) => s && s.probe && (
+        s.probe.scheduled ||
+        s.probe.running ||
+        s.probe.count > 0 ||
+        (Array.isArray(s.probe.results) && s.probe.results.length)
+      )
     );
     if (!regStopping && needProbe.length && !backendProbed && !regProbeRunning) {
       // Fire and continue polling; probe results append to log.
@@ -4253,6 +4878,7 @@ async function pollRegSession() {
 
     regFinishedNotified = true;
     regStopping = false;
+    setRegPaused(false);
     // Keep track after finish so refresh can still reopen the final card.
     saveRegTrack();
     const success = Math.max(
@@ -6573,6 +7199,12 @@ if ($("btn-stop-reg") && !$("btn-stop-reg").onclick) {
 if ($("btn-stop-reg-inline") && !$("btn-stop-reg-inline").onclick) {
   on("btn-stop-reg-inline", "onclick", () => { stopRegistration().catch(() => {}); });
 }
+if ($("btn-pause-reg") && !$("btn-pause-reg").onclick) {
+  on("btn-pause-reg", "onclick", () => { toggleRegistrationPause().catch(() => {}); });
+}
+if ($("btn-pause-reg-inline") && !$("btn-pause-reg-inline").onclick) {
+  on("btn-pause-reg-inline", "onclick", () => { toggleRegistrationPause().catch(() => {}); });
+}
 if ($("btn-refresh-reg-inline") && !$("btn-refresh-reg-inline").onclick) {
   on("btn-refresh-reg-inline", "onclick", () => {
     refreshRegistrationProgress({ toastIfEmpty: true }).catch(() => {});
@@ -6705,6 +7337,7 @@ async function loadUsageEvents({ reset = false } = {}) {
     const data = await api("/usage/events?" + params.toString());
     if (seq !== usageEventsLoadSeq) return;
     const items = (data && data.items) || [];
+    try { updateLogsKpi(items); } catch (_) {}
     usageEventsPage = Number(data.page || usageEventsPage) || 1;
     usageEventsTotalPages = Number(data.total_pages || 1) || 1;
     if ($("usage-events-info")) {
@@ -6837,20 +7470,41 @@ function renderUsageBars(series) {
   if (!host) return;
   const rows = Array.isArray(series) ? series : [];
   if (!rows.length) {
-    host.innerHTML = '<div class="g2a-muted">暂无数据</div>';
+    host.innerHTML = '<div class="g2a-empty">暂无按日趋势数据</div>';
     return;
   }
   const maxTok = Math.max(1, ...rows.map((r) => Number(r.total_tokens || 0)));
+  const sumTok = rows.reduce((a, r) => a + Number(r.total_tokens || 0), 0) || 1;
   host.innerHTML = rows.map((r) => {
     const tok = Number(r.total_tokens || 0);
     const req = Number(r.requests || 0);
     const h = Math.max(4, Math.round((tok / maxTok) * 100));
-    return `<div class="g2a-usage-bar" title="${esc(r.day)} · ${fmtNum(tok)} tok · ${req} 请求">
+    const share = ((tok / sumTok) * 100).toFixed(1);
+    return `<div class="g2a-usage-bar" title="${esc(r.day)} · ${fmtNum(tok)} tok (${share}%) · ${req} 请求">
       <div class="g2a-usage-bar-fill" style="height:${h}%"></div>
       <div class="g2a-usage-bar-label">${esc(String(r.day || "").slice(5))}</div>
       <div class="g2a-usage-bar-val">${fmtNum(tok)}</div>
     </div>`;
   }).join("");
+}
+
+function renderRateCell(rate) {
+  if (rate == null || rate === "") return '<span class="g2a-muted">—</span>';
+  const p = clampPct(rate);
+  return `<div class="g2a-rate">
+    <span class="num">${p.toFixed(p % 1 === 0 ? 0 : 1)}%</span>
+    ${renderMeter(p, { showPct: false, size: "sm", level: meterLevel(p) })}
+  </div>`;
+}
+
+function renderShareCell(value, total) {
+  const v = Number(value || 0);
+  const t = Math.max(1, Number(total || 0));
+  const p = clampPct((v / t) * 100);
+  return `<div class="g2a-share">
+    <div class="g2a-share-meta"><span>${fmtNum(v)}</span><span>${p.toFixed(1)}%</span></div>
+    ${renderMeter(p, { showPct: false, size: "sm", level: "is-info" })}
+  </div>`;
 }
 
 function renderUsageTable(tbodyId, items, kind) {
@@ -6861,17 +7515,17 @@ function renderUsageTable(tbodyId, items, kind) {
     tb.innerHTML = `<tr><td colspan="${kind === "account" ? 6 : 4}" class="g2a-muted">暂无数据</td></tr>`;
     return;
   }
+  const tokenTotal = list.reduce((a, it) => a + Number(it.total_tokens || 0), 0);
   if (kind === "account") {
     tb.innerHTML = list.map((it) => {
       const label = it.email || it.id || "—";
-      const rate = it.success_rate != null ? (it.success_rate + "%") : "—";
       return `<tr>
         <td><div class="mono">${esc(label)}</div><div class="g2a-muted" style="font-size:11px">${esc(it.id || "")}</div></td>
         <td>${fmtNum(it.requests)}</td>
         <td>${fmtNum(it.success)}</td>
         <td>${fmtNum(it.fail)}</td>
-        <td class="mono">${fmtNum(it.total_tokens)}</td>
-        <td>${esc(rate)}</td>
+        <td>${renderShareCell(it.total_tokens, tokenTotal)}</td>
+        <td>${renderRateCell(it.success_rate)}</td>
       </tr>`;
     }).join("");
     return;
@@ -6880,12 +7534,11 @@ function renderUsageTable(tbodyId, items, kind) {
     const label = kind === "key"
       ? ((it.name || it.prefix || it.id || "—") + (it.prefix ? ` · ${it.prefix}` : ""))
       : (it.id || "—");
-    const rate = it.success_rate != null ? (it.success_rate + "%") : "—";
     return `<tr>
       <td class="mono">${esc(label)}</td>
       <td>${fmtNum(it.requests)}</td>
-      <td class="mono">${fmtNum(it.total_tokens)}</td>
-      <td>${esc(rate)}</td>
+      <td>${renderShareCell(it.total_tokens, tokenTotal)}</td>
+      <td>${renderRateCell(it.success_rate)}</td>
     </tr>`;
   }).join("");
 }
@@ -6912,19 +7565,27 @@ async function loadUsage() {
     const fmtRatio = (v) => (v == null || v === "" ? "—" : `${v}%`);
     const grid = $("usage-stats-grid");
     if (grid) {
+      const todayRate = today.success_rate != null ? clampPct(today.success_rate) : null;
+      const winRate = window.success_rate != null ? clampPct(window.success_rate) : null;
+      const cacheTodayPct = cacheToday.token_hit_ratio != null ? clampPct(cacheToday.token_hit_ratio) : null;
+      const cacheWinPct = cacheWin.token_hit_ratio != null ? clampPct(cacheWin.token_hit_ratio) : null;
       grid.innerHTML = `
         <div class="stat"><div class="label">今日请求</div><div class="value">${fmtNum(today.requests)}</div>
-          <div class="sub">成功 ${fmtNum(today.success)} · 失败 ${fmtNum(today.fail)}${today.success_rate != null ? ` · ${today.success_rate}%` : ""}</div></div>
+          ${todayRate != null ? renderMeter(todayRate, { label: "成功率", level: meterLevel(todayRate), size: "sm" }) : ""}
+          <div class="sub">成功 ${fmtNum(today.success)} · 失败 ${fmtNum(today.fail)}</div></div>
         <div class="stat"><div class="label">今日 token</div><div class="value mono">${fmtNum(today.total_tokens)}</div>
           <div class="sub">输入 ${fmtNum(today.prompt_tokens)} · 输出 ${fmtNum(today.completion_tokens)}</div></div>
         <div class="stat"><div class="label">今日缓存命中</div><div class="value mono">${fmtRatio(cacheToday.token_hit_ratio)}</div>
+          ${cacheTodayPct != null ? renderMeter(cacheTodayPct, { showPct: false, level: meterLevel(cacheTodayPct), size: "sm" }) : ""}
           <div class="sub">读 ${fmtNum(cacheToday.cache_read_tokens || 0)} / 输入 ${fmtNum(cacheToday.prompt_tokens || 0)} · 请求命中 ${fmtRatio(cacheToday.request_hit_ratio)}</div></div>
         <div class="stat"><div class="label">近 ${usageDays} 天 token</div><div class="value mono">${fmtNum(window.total_tokens)}</div>
-          <div class="sub">请求 ${fmtNum(window.requests)}${window.success_rate != null ? ` · 成功率 ${window.success_rate}%` : ""}</div></div>
+          ${winRate != null ? renderMeter(winRate, { label: "成功率", level: meterLevel(winRate), size: "sm" }) : ""}
+          <div class="sub">请求 ${fmtNum(window.requests)}</div></div>
         <div class="stat"><div class="label">近 ${usageDays} 天缓存命中</div><div class="value mono">${fmtRatio(cacheWin.token_hit_ratio)}</div>
-          <div class="sub">读 ${fmtNum(cacheWin.cache_read_tokens || 0)} / 输入 ${fmtNum(cacheWin.prompt_tokens || 0)} · 请求命中 ${fmtRatio(cacheWin.request_hit_ratio)}</div></div>
+          ${cacheWinPct != null ? renderMeter(cacheWinPct, { showPct: false, level: meterLevel(cacheWinPct), size: "sm" }) : ""}
+          <div class="sub">读 ${fmtNum(cacheWin.cache_read_tokens || 0)} / 输入 ${fmtNum(cacheWin.prompt_tokens || 0)}</div></div>
         <div class="stat"><div class="label">累计 token</div><div class="value mono">${fmtNum(life.total_tokens)}</div>
-          <div class="sub">请求 ${fmtNum(life.requests)} · 累计缓存读 ${fmtNum(cacheLife.cache_read_tokens || 0)} · 源 ${esc((sum && sum.source) || "—")}</div></div>
+          <div class="sub">请求 ${fmtNum(life.requests)} · 缓存读 ${fmtNum(cacheLife.cache_read_tokens || 0)} · 源 ${esc((sum && sum.source) || "—")}</div></div>
       `;
     }
     if ($("usage-source")) {

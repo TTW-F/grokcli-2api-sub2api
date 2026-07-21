@@ -21,7 +21,7 @@ services:
       TZ: "${TZ:-Asia/Shanghai}"
       PGTZ: "${TZ:-Asia/Shanghai}"
       POSTGRES_USER: grok2api
-      POSTGRES_PASSWORD: grok2api
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
       POSTGRES_DB: grok2api
     volumes:
       - grok2api_pg:/var/lib/postgresql/data
@@ -34,10 +34,9 @@ services:
 
   # Single app container: API + inline Turnstile Solver (same process tree)
   grokcli-2api:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: grokcli-2api:local
+    # Use the upstream release image so first deployment does not locally build
+    # browser binaries. Pin updates in GROK2API_IMAGE after validation.
+    image: "${GROK2API_IMAGE:-ghcr.io/hm2899/grokcli-2api:1.9.91}"
     container_name: grokcli-2api
     env_file:
       - path: .env
@@ -46,7 +45,7 @@ services:
       # Only the app API is published. Postgres/Redis stay internal-only
       # (compose network). Inline Turnstile Solver listens on container
       # loopback 127.0.0.1:5072 and is NOT published to the host.
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     shm_size: "1gb"
     security_opt:
       - seccomp:unconfined
@@ -64,8 +63,8 @@ services:
       # In-stack service DNS (do not use 127.0.0.1 here)
       REDIS_URL: "redis://redis:6379/0"
       GROK2API_REDIS_URL: "redis://redis:6379/0"
-      DATABASE_URL: "postgresql://grok2api:grok2api@postgres:5432/grok2api"
-      GROK2API_DATABASE_URL: "postgresql://grok2api:grok2api@postgres:5432/grok2api"
+      DATABASE_URL: "postgresql://grok2api:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/grok2api"
+      GROK2API_DATABASE_URL: "postgresql://grok2api:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/grok2api"
       # Inline local Turnstile Solver (same container)
       GROK2API_CAPTCHA_PROVIDER: "${GROK2API_CAPTCHA_PROVIDER:-local}"
       CAPTCHA_PROVIDER: "${CAPTCHA_PROVIDER:-local}"
@@ -82,8 +81,10 @@ services:
       TURNSTILE_LAZY: "${TURNSTILE_LAZY:-1}"
       TURNSTILE_IDLE_SEC: "${TURNSTILE_IDLE_SEC:-180}"
     healthcheck:
-      # $$ keeps substitution inside the container so override ports (e.g. 40081) work
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${GROK2API_PORT:-3000}/health >/dev/null"]
+      # /health returns 503 while the account pool is empty, and /v1/models
+      # requires an API key once client keys exist. Validate the dependency
+      # state from the health payload instead of either HTTP status alone.
+      test: ["CMD-SHELL", "curl -sS http://127.0.0.1:$${GROK2API_PORT:-3000}/health | python -c 'import json,sys; h=json.load(sys.stdin); s=h.get(\"store\",{}); ok=h.get(\"status\") in (\"ok\",\"auth_error\") and s.get(\"redis\",{}).get(\"ok\") and s.get(\"postgres\",{}).get(\"ok\") and h.get(\"registration\",{}).get(\"available\"); sys.exit(0 if ok else 1)' "]
       interval: 10s
       timeout: 3s
       retries: 12
@@ -91,6 +92,12 @@ services:
     volumes:
       - ./data:/app/data
       - ./turnstile-solver/logs:/app/turnstile-solver/logs
+      # Local UI/backend overrides so host edits are not clobbered by image contents.
+      # Remove these binds when running a pure release image without local changes.
+      - ./static:/app/static
+      - ./grok2api:/app/grok2api
+      - ./grok-build-auth:/app/grok-build-auth
+      - ./scripts:/app/scripts
     depends_on:
       redis:
         condition: service_healthy

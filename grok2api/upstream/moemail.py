@@ -16,6 +16,7 @@ import email
 import os
 import random
 import re
+import threading
 import time
 from email import policy
 from typing import Any
@@ -36,6 +37,10 @@ from grok2api.config import (
 # Official YYDS Mail API host (docs: https://vip.215.im/docs).
 YYDS_DEFAULT_BASE_URL = "https://maliapi.215.im"
 YYDS_DEFAULT_DOMAIN = ""  # must be chosen from GET /v1/domains or admin config
+YYDS_DOMAIN_RETRY_LIMIT = 5
+YYDS_DOMAIN_QUARANTINE_SEC = 3600.0
+_yyds_domain_quarantine: dict[str, float] = {}
+_yyds_domain_quarantine_lock = threading.Lock()
 
 # Official GPTMail host (docs: https://mail.chatgpt.org.uk/zh/api/).
 GPTMAIL_DEFAULT_BASE_URL = "https://mail.chatgpt.org.uk"
@@ -114,19 +119,37 @@ def normalize_mail_provider(provider: str | None, *, base_url: str | None = None
 
 
 def normalize_yyds_base_url(base_url: str | None = None) -> str:
-    """Normalize user input (docs URL / trailing /v1) to API origin."""
+    """Normalize user input (docs URL / trailing /v1) to API origin.
+
+    Always pin to the official YYDS API host when the input is empty, a docs
+    portal, or a foreign mail provider host (MoeMail / GPTMail placeholders).
+    """
     raw = (base_url or "").strip()
     if not raw:
         return YYDS_DEFAULT_BASE_URL
-    # Common mistakes: paste docs portal or bare path.
     lower = raw.lower()
+    # Common mistakes: paste docs portal or bare path.
     if "vip.215.im" in lower and "maliapi" not in lower:
+        return YYDS_DEFAULT_BASE_URL
+    # Reject foreign/placeholder hosts so YYDS never talks to MoeMail/GPTMail.
+    foreign_markers = (
+        "chatgpt.org.uk",
+        "gptmail",
+        "moemail",
+        "example.com",
+        "temp-email-api",
+        "awsl.uk",
+        "521884.xyz",
+    )
+    if any(marker in lower for marker in foreign_markers):
         return YYDS_DEFAULT_BASE_URL
     parsed = urlparse(raw if "://" in raw else f"https://{raw}")
     origin = f"{parsed.scheme or 'https'}://{parsed.netloc}".rstrip("/")
     if not parsed.netloc:
         return YYDS_DEFAULT_BASE_URL
-    # Strip accidental /v1 /docs suffixes from path-only pastes handled above.
+    # Prefer the known API host when netloc is clearly YYDS.
+    if "215.im" in origin.lower() and "maliapi" not in origin.lower():
+        return YYDS_DEFAULT_BASE_URL
     return origin or YYDS_DEFAULT_BASE_URL
 
 
@@ -476,26 +499,38 @@ def yyds_create_mailbox(
     # Never fall back to MOEMAIL_DOMAIN (MoeMail default / example.com). Empty
     # means auto: randomly pick a healthy public domain from GET /v1/domains.
     dom = (domain or "").strip().lstrip("@").strip(".")
-    if not dom:
-        dom = yyds_pick_domain(api_key=key, base_url=base) or ""
-    if not dom:
-        raise ValueError(
-            "YYDS Mail domain auto-fetch failed. Leave domain empty for random "
-            "public domain, or set an explicit domain from GET /v1/domains."
-        )
+    auto_domain = not bool(dom)
     local = (name or "").strip().lower() or None
-    payload: dict[str, Any] = {"domain": dom}
-    if local:
-        payload["localPart"] = local
-
+    last_restricted_domain = ""
     with httpx.Client(timeout=30.0) as client:
         headers = {**_headers(key), "Content-Type": "application/json"}
-        resp = client.post(f"{base}/v1/accounts", json=payload, headers=headers)
-        if resp.status_code >= 400:
+        for _ in range(YYDS_DOMAIN_RETRY_LIMIT if auto_domain else 1):
+            if auto_domain:
+                dom = yyds_pick_domain(api_key=key, base_url=base) or ""
+                if not dom:
+                    raise ValueError(
+                        "YYDS Mail domain auto-fetch failed. Leave domain empty for random "
+                        "public domain, or set an explicit domain from GET /v1/domains."
+                    )
+            payload: dict[str, Any] = {"domain": dom}
+            if local:
+                payload["localPart"] = local
+            resp = client.post(f"{base}/v1/accounts", json=payload, headers=headers)
+            if resp.status_code < 400:
+                data = resp.json()
+                break
+            if auto_domain and _is_shared_domain_restricted(resp):
+                last_restricted_domain = dom
+                _quarantine_yyds_domain(dom)
+                continue
             raise RuntimeError(
                 f"YYDS create failed {resp.status_code}: {resp.text[:500]}"
             )
-        data = resp.json()
+        else:
+            raise RuntimeError(
+                "YYDS create failed: all candidate domains were restricted; "
+                f"last_domain={last_restricted_domain or 'unknown'}"
+            )
 
     # Envelope: { success, data: { id, address, token, ... } }
     body = data.get("data") if isinstance(data, dict) and "data" in data else data
@@ -571,6 +606,7 @@ def yyds_pick_domain(
     *,
     api_key: str | None = None,
     base_url: str | None = None,
+    exclude: set[str] | None = None,
 ) -> str | None:
     """Randomly pick a healthy public domain from YYDS catalog.
 
@@ -578,10 +614,75 @@ def yyds_pick_domain(
     the full usable set so batch registration rotates domains.
     Empty admin domain => call this.
     """
+    blocked = set(exclude or ())
+    now = time.monotonic()
+    with _yyds_domain_quarantine_lock:
+        expired = [d for d, until in _yyds_domain_quarantine.items() if until <= now]
+        for d in expired:
+            _yyds_domain_quarantine.pop(d, None)
+        blocked.update(
+            d for d, until in _yyds_domain_quarantine.items() if until > now
+        )
     domains = yyds_list_domains(api_key=api_key, base_url=base_url)
+    blocked.update(_redis_quarantined_yyds_domains(domains))
+    domains = [d for d in domains if d not in blocked]
     if not domains:
         return None
     return random.choice(domains)
+
+
+def _quarantine_yyds_domain(domain: str) -> None:
+    normalized = (domain or "").strip().lower().lstrip("@").strip(".")
+    if not normalized:
+        return
+    with _yyds_domain_quarantine_lock:
+        _yyds_domain_quarantine[normalized] = (
+            time.monotonic() + YYDS_DOMAIN_QUARANTINE_SEC
+        )
+    try:
+        from grok2api.store.redis_client import get_client, key
+
+        client = get_client()
+        if client is not None:
+            client.set(
+                key("yyds", "domain-quarantine", normalized),
+                "1",
+                ex=max(1, int(YYDS_DOMAIN_QUARANTINE_SEC)),
+            )
+    except Exception:
+        pass
+
+
+def quarantine_yyds_domain(domain: str) -> None:
+    """Quarantine a domain rejected by a downstream signup provider."""
+    _quarantine_yyds_domain(domain)
+
+
+def _redis_quarantined_yyds_domains(domains: list[str]) -> set[str]:
+    if not domains:
+        return set()
+    try:
+        from grok2api.store.redis_client import get_client, key
+
+        client = get_client()
+        if client is None:
+            return set()
+        keys = [key("yyds", "domain-quarantine", domain) for domain in domains]
+        values = client.mget(keys)
+        return {domain for domain, value in zip(domains, values) if value is not None}
+    except Exception:
+        return set()
+
+
+def _is_shared_domain_restricted(resp: httpx.Response) -> bool:
+    text = resp.text or ""
+    if "shared_domain_restricted" in text.lower():
+        return True
+    try:
+        body = resp.json()
+    except ValueError:
+        return False
+    return "shared_domain_restricted" in str(body).lower()
 
 
 def yyds_fetch_messages(

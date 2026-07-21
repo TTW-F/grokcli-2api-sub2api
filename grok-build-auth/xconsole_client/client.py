@@ -890,7 +890,12 @@ class XConsoleAuthClient:
                 _time.sleep(0.8 * attempt)
 
         if token and (save or email):
-            save_sso(token, email=email, password=password, output_dir=output_dir)
+            try:
+                save_sso(token, email=email, password=password, output_dir=output_dir)
+            except OSError as exc:
+                # Read-only package mounts must not fail SSO extraction.
+                if self.debug:
+                    print(f"  [sso] save skipped: {exc}")
         return token
 
     def obtain_session_via_password(

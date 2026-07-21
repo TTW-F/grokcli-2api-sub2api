@@ -435,8 +435,30 @@ class SSOExtractor:
 # SSO persistence — save extracted tokens to a dedicated directory
 # --------------------------------------------------------------------------- #
 
-# Default output directory, resolved relative to the xconsole repo root.
+# Default output directory. Prefer a writable data path when the package tree
+# is mounted read-only (Docker host binds of grok-build-auth).
 def _default_output_dir() -> Path:
+    env = (
+        os.environ.get("GROK2API_SSO_OUTPUT_DIR")
+        or os.environ.get("XCONSOLE_SSO_OUTPUT_DIR")
+        or ""
+    ).strip()
+    if env:
+        return Path(env)
+    # Common container layout: /app/data is writable.
+    for candidate in (
+        Path("/app/data/register_sso"),
+        Path.cwd() / "data" / "register_sso",
+        Path(__file__).resolve().parent.parent / "sso_output",
+    ):
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            probe = candidate / ".write_probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return candidate
+        except Exception:
+            continue
     return Path(__file__).resolve().parent.parent / "sso_output"
 
 
@@ -462,13 +484,19 @@ def save_sso(
         token: The ``sso`` cookie value (JWT string).
         email: Associated email address (optional, for bookkeeping).
         password: Associated password (optional, for bookkeeping).
-        output_dir: Target directory.  Defaults to ``<xconsole>/sso_output/``.
+        output_dir: Target directory.  Defaults to a writable data path or
+            ``<xconsole>/sso_output/``.
 
     Returns:
         The path to the written file.
     """
     target = Path(output_dir) if output_dir else _default_output_dir()
-    target.mkdir(parents=True, exist_ok=True)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        # Last-resort fallback when package tree is read-only.
+        target = Path("/tmp/xconsole_sso_output")
+        target.mkdir(parents=True, exist_ok=True)
 
     # Microsecond + short email salt so concurrent writers don't clobber.
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")

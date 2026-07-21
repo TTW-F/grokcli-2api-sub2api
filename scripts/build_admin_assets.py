@@ -37,7 +37,7 @@ def main() -> None:
     (DIST / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
     for path in sorted(ADMIN.glob("*.html")):
-        html = path.read_text()
+        html = path.read_text(encoding="utf-8")
         html = re.sub(
             r'href="/static/css/admin-antd\.css[^"]*"',
             f'href="{manifest["admin-antd.css"]}"',
@@ -45,6 +45,11 @@ def main() -> None:
         )
         html = re.sub(
             r'href="/static/dist/admin-antd\.[^"]+\.css"',
+            f'href="{manifest["admin-antd.css"]}"',
+            html,
+        )
+        html = re.sub(
+            r'href="/static/dist/admin-antd\.PLACEHOLDER\.css"',
             f'href="{manifest["admin-antd.css"]}"',
             html,
         )
@@ -62,7 +67,12 @@ def main() -> None:
                 f'src="{hashed}"',
                 html,
             )
-        path.write_text(html)
+            html = re.sub(
+                rf'src="/static/dist/{re.escape(base)}\.PLACEHOLDER\.js"',
+                f'src="{hashed}"',
+                html,
+            )
+        path.write_text(html, encoding="utf-8")
         print("html", path.name)
     print("OK")
 
